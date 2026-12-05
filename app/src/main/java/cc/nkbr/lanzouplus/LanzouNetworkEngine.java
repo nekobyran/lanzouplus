@@ -341,7 +341,7 @@ abstract class LanzouNetworkEngine {
       if(!LANZOU_HOST.matcher(host).matches())return;
       if(page.requestUserAgent!=null&&!page.requestUserAgent.isEmpty())USER_VERIFICATION_AGENTS.put(host,page.requestUserAgent);
       importUserVerificationCookie(page.url,page.cookie);
-      CHALLENGED_ORIGINS.remove(url.getProtocol()+"://"+url.getAuthority());
+      clearChallengedOrigin(page.url);
       BROWSER_PAGE_CACHE.put(browserCacheKey(page.url,page.requestUserAgent),copyPage(page));
     }catch(java.net.MalformedURLException error){return;}
   }
@@ -411,6 +411,13 @@ abstract class LanzouNetworkEngine {
   static DirectLink copyPage(DirectLink value){if(value==null)return null;DirectLink out=new DirectLink();out.url=value.url;out.html=value.html;out.cookie=value.cookie;out.createdAt=value.createdAt;out.requestUserAgent=value.requestUserAgent;out.browserRendered=value.browserRendered;out.verificationComplete=value.verificationComplete;out.downloadResponse=value.downloadResponse;out.httpStatus=value.httpStatus;return out;}
   static DirectLink cachedBrowserPage(String url,String userAgent){DirectLink cached=BROWSER_PAGE_CACHE.get(browserCacheKey(url,requestUserAgent(url,userAgent)));return cached!=null&&System.currentTimeMillis()-cached.createdAt<SESSION_TTL_MS&&verifiedBrowserUseful(cached,false)?copyPage(cached):null;}
   static DirectLink renderedPageIfUseful(DirectLink nativePage,String requestUrl,String requestCookie,long deadline,String userAgent)throws Exception{
+    /*
+     * Folder/list resolution is an HTTP/route problem. Rendering every mirror shell that looks
+     * unfamiliar spawns isolated WebView processes for each candidate and turns a WAF response
+     * into a browser-process storm. Only the direct-download scope may use the JS fallback.
+     */
+    if(currentUaScope()!=UA_SCOPE_DIRECT||SEARCH_CONNECTIONS.get()!=null)return nativePage;
+    if(nativePage!=null&&isWafChallengePage(nativePage.html))return nativePage;
     if(browserUseful(nativePage))return nativePage;
     if(!configuredWebViewFallbackEnabled)return nativePage;
     String url=requestUrl==null||requestUrl.trim().isEmpty()?nativePage==null?"":nativePage.url:requestUrl.trim();
@@ -493,20 +500,138 @@ abstract class LanzouNetworkEngine {
       DirectLink page=result.get();if(page==null)throw new IOException("WebView 未返回页面");return page;
     }finally{terminal.set(true);handler.post(cleanup);}
   }
+
+  /**
+   * One bounded, image-enabled WebView transaction used by {@link WafVerificationGate}.
+   *
+   * <p>It deliberately does not consult {@code SEARCH_CONNECTIONS}: full-source search must be
+   * able to pass a WAF once and then reuse the site cookie, instead of turning every challenged
+   * folder into a permanent failure. The gate serializes callers, so this is the only WebView
+   * rendering path used for a shared verification.</p>
+   */
+  static boolean renderWafVerificationPage(String url,long deadline)throws Exception{
+    Context ctx=appContext;if(ctx==null||url==null||url.trim().isEmpty())return false;
+    acquireBrowserSlot(deadline);
+    final String target=url.trim(),ua=verificationUserAgent();
+    final CountDownLatch latch=new CountDownLatch(1);
+    final java.util.concurrent.atomic.AtomicBoolean terminal=new java.util.concurrent.atomic.AtomicBoolean(),
+        released=new java.util.concurrent.atomic.AtomicBoolean(),evaluating=new java.util.concurrent.atomic.AtomicBoolean(),
+        success=new java.util.concurrent.atomic.AtomicBoolean(false);
+    final java.util.concurrent.atomic.AtomicInteger attempts=new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicReference<android.webkit.WebView> holder=new java.util.concurrent.atomic.AtomicReference<>();
+    final java.util.concurrent.atomic.AtomicReference<LanzouSliderVerification> slider=new java.util.concurrent.atomic.AtomicReference<>();
+    final android.os.Handler handler=new android.os.Handler(android.os.Looper.getMainLooper());
+    final Runnable[] poll=new Runnable[1];
+    final Runnable cleanup=()->{
+      if(!released.compareAndSet(false,true))return;
+      handler.removeCallbacksAndMessages(null);
+      LanzouSliderVerification verification=slider.getAndSet(null);
+      if(verification!=null)try{verification.close();}catch(Throwable ignored){}
+      android.webkit.WebView web=holder.getAndSet(null);
+      if(web!=null){try{web.stopLoading();web.destroy();}catch(Throwable ignored){}}
+      releaseBrowserSlot();
+      latch.countDown();
+    };
+    handler.post(()->{
+      try{
+        android.webkit.CookieManager cookies=android.webkit.CookieManager.getInstance();cookies.setAcceptCookie(true);
+        String seed=userVerificationCookie(target);
+        if(seed!=null&&!seed.isEmpty())for(Map.Entry<String,String> entry:cookieValues(seed).entrySet())cookies.setCookie(target,entry.getKey()+"="+entry.getValue()+"; Path=/");
+        android.webkit.WebView web=new android.webkit.WebView(ctx);holder.set(web);
+        android.webkit.WebSettings settings=web.getSettings();settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);
+        settings.setBlockNetworkImage(false);settings.setLoadsImagesAutomatically(true);settings.setCacheMode(android.webkit.WebSettings.LOAD_NO_CACHE);
+        settings.setUserAgentString(ua);settings.setUseWideViewPort(true);settings.setLoadWithOverviewMode(true);
+        cookies.setAcceptThirdPartyCookies(web,true);
+        android.util.DisplayMetrics metrics=ctx.getResources().getDisplayMetrics();
+        web.measure(android.view.View.MeasureSpec.makeMeasureSpec(metrics.widthPixels,android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(metrics.heightPixels,android.view.View.MeasureSpec.EXACTLY));
+        web.layout(0,0,metrics.widthPixels,metrics.heightPixels);
+        web.setWebViewClient(new android.webkit.WebViewClient(){
+          @Override public void onPageFinished(android.webkit.WebView view,String loadedUrl){if(!terminal.get())handler.postDelayed(poll[0],120L);}
+        });
+        poll[0]=()->{
+          if(terminal.get()||evaluating.getAndSet(true))return;
+          if(deadline!=NO_DEADLINE&&System.nanoTime()>=deadline){terminal.set(true);cleanup.run();return;}
+          try{
+            web.evaluateJavascript("(function(){return document.documentElement?document.documentElement.outerHTML:'';})()",value->{
+              evaluating.set(false);if(terminal.get())return;
+              String html="";try{html=new JSONArray('['+value+']').optString(0);}catch(JSONException ignored){}
+              DirectLink page=new DirectLink();page.url=firstNonEmpty(web.getUrl(),target);page.html=html;
+              page.requestUserAgent=ua;page.browserRendered=true;page.httpStatus=200;page.createdAt=System.currentTimeMillis();
+              if(browserUseful(page)){
+                try{cookies.flush();}catch(Throwable ignored){}
+                page.cookie=firstNonEmpty(cookies.getCookie(page.url));page.verificationComplete=true;
+                importUserVerificationPage(page);WafVerificationGate.rememberVerified(page.url);
+                success.set(true);terminal.set(true);cleanup.run();return;
+              }
+              if(isWafChallengePage(html)){
+                if(slider.get()!=null){handler.postDelayed(poll[0],180L);return;}
+                int attempt=attempts.incrementAndGet();
+                if(attempt>3){terminal.set(true);cleanup.run();return;}
+                long attemptDeadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(8L);
+                if(deadline!=NO_DEADLINE)attemptDeadline=Math.min(deadline,attemptDeadline);
+                if(attemptDeadline-System.nanoTime()<TimeUnit.MILLISECONDS.toNanos(450L)){terminal.set(true);cleanup.run();return;}
+                LanzouSliderVerification transaction=new LanzouSliderVerification(web,attemptDeadline,passed->{
+                  if(terminal.get())return;
+                  LanzouSliderVerification current=slider.getAndSet(null);
+                  if(passed&&current!=null){
+                    DirectLink verified=current.verifiedPage();
+                    if(verified!=null){
+                      try{cookies.flush();}catch(Throwable ignored){}
+                      verified.cookie=firstNonEmpty(cookies.getCookie(verified.url));verified.verificationComplete=true;
+                      importUserVerificationPage(verified);WafVerificationGate.rememberVerified(verified.url);
+                      success.set(true);terminal.set(true);cleanup.run();return;
+                    }
+                  }
+                  if(attempts.get()>=3){terminal.set(true);cleanup.run();return;}
+                  handler.postDelayed(()->{if(!terminal.get())web.loadUrl(target);},280L);
+                },wafAutoTuning(attempt-1));
+                slider.set(transaction);
+                try{transaction.start();}catch(Throwable error){slider.set(null);terminal.set(true);cleanup.run();}
+                return;
+              }
+              handler.postDelayed(poll[0],180L);
+            });
+          }catch(Throwable error){evaluating.set(false);handler.postDelayed(poll[0],250L);}
+        };
+        web.loadUrl(target);
+        handler.postDelayed(poll[0],180L);
+      }catch(Throwable error){terminal.set(true);cleanup.run();}
+    });
+    try{
+      long wait=deadline==NO_DEADLINE?TimeUnit.SECONDS.toMillis(25L):Math.max(1L,TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime()));
+      if(!latch.await(wait,TimeUnit.MILLISECONDS)){terminal.set(true);handler.post(cleanup);}
+    }catch(InterruptedException interrupted){terminal.set(true);handler.post(cleanup);throw interrupted;}
+    return success.get();
+  }
+
+  static LanzouSliderVerification.Tuning wafAutoTuning(int index){
+    float[] distances={1.02f,.97f,1.05f},durations={1f,1.35f,.8f},jitters={0f,2f,3.5f};
+    int slot=Math.floorMod(index,distances.length);
+    return new LanzouSliderVerification.Tuning(distances[slot],durations[slot],jitters[slot],2200L);
+  }
   static int browserWaitMillisUnchecked(long deadline){try{return browserWaitMillis(deadline);}catch(Exception ignored){return 400;}}
   static DirectLink getGuarded(String url,long deadline)throws Exception{return getGuarded(url,deadline,ANDROID_UA);}
   static DirectLink getGuarded(String url,long deadline,String userAgent)throws Exception{return getGuarded(url,deadline,userAgent,"");}
   static DirectLink getGuarded(String url,long deadline,String userAgent,String initialCookie)throws Exception{
     String current=url,cookie=initialCookie==null?"":initialCookie;DirectLink page=null;
-    for(int round=0;round<3;round++){
+    for(int round=0;round<4;round++){
       String requestCookie=mergeCookieHeaders(cookie,userVerificationCookie(current));
       try{page=getPage(current,requestCookie,deadline,userAgent);}
       catch(InterruptedException interrupted){throw interrupted;}
       catch(Exception error){DirectLink rendered=renderedPageIfUseful(null,current,requestCookie,deadline,userAgent);if(rendered==null)throw error;return rendered;}
-      String value=acwCookie(page.html);if(value.isEmpty()){rememberSolvedAcwCookies(current,page.cookie);return renderedPageIfUseful(page,current,mergeCookieHeaders(requestCookie,page.cookie),deadline,userAgent);}
+      String value=acwCookie(page.html);
+      if(value.isEmpty()){
+        rememberSolvedAcwCookies(current,page.cookie);
+        if(isWafChallengePage(page.html)){
+          markChallengedOrigin(firstNonEmpty(page.url,current));
+          throw new UserVerificationRequiredException(firstNonEmpty(page.url,current));
+        }
+        return renderedPageIfUseful(page,current,mergeCookieHeaders(requestCookie,page.cookie),deadline,userAgent);
+      }
       current=page.url==null||page.url.isEmpty()?current:page.url;cookie=mergeCookie(page.cookie,"acw_sc__v2",value);rememberSolvedAcwCookies(current,cookie);
     }
-    if(page!=null&&!acwCookie(page.html).isEmpty()){page=renderedPageIfUseful(page,current,page.cookie,deadline,userAgent);if(!browserUseful(page)){IOException challenge=acwChallengeFailure(page==null?"":page.html,page==null?"":page.url,current);if(challenge!=null)throw challenge;throw new IOException("蓝奏 ACW 验证未完成");}}
+    if(page!=null&&!acwCookie(page.html).isEmpty()){page=renderedPageIfUseful(page,current,page.cookie,deadline,userAgent);if(!browserUseful(page)){IOException challenge=acwChallengeFailure(page==null?"":page.html,page==null?"":page.url,current);if(challenge!=null){markChallengedOrigin(firstNonEmpty(page.url,current));throw challenge;}throw new IOException("蓝奏 ACW 验证未完成");}}
     return page;
   }
     static void applyChromiumHints(HttpURLConnection c,String userAgent){String ua=userAgent==null?"":userAgent,major=cap(ua,"Chrome/([0-9]+)");if(major.isEmpty())return;boolean mobile=ua.toLowerCase(Locale.ROOT).contains("android")||ua.toLowerCase(Locale.ROOT).contains("mobile");c.setRequestProperty("Sec-CH-UA","\"Chromium\";v=\""+major+"\", \"Google Chrome\";v=\""+major+"\", \"Not)A;Brand\";v=\"24\"");c.setRequestProperty("Sec-CH-UA-Mobile",mobile?"?1":"?0");c.setRequestProperty("Sec-CH-UA-Platform",mobile?"\"Android\"":"\"Windows\"");}
@@ -562,7 +687,7 @@ abstract class LanzouNetworkEngine {
       return post(url,data,page,deadline,userAgent,true);
     }
   }
-    static String post(String url,Map<String,String> data,DirectLink page,long deadline,String userAgent,boolean lenientTls)throws Exception{synchronized(page){String lastChallenge="";for(int round=0;round<3;round++){if(Thread.currentThread().isInterrupted())throw new InterruptedException();checkDeadline(deadline);HttpURLConnection c=openHttp(new URL(url),lenientTls);trackConnection(c,true);try{applyTimeouts(c,deadline);c.setInstanceFollowRedirects(false);c.setDoOutput(true);c.setRequestMethod("POST");applyAjaxHeaders(c,firstNonEmpty(page.requestUserAgent,userAgent));c.setRequestProperty("Referer",page.url);c.setRequestProperty("Origin",origin(page.url));if(!page.cookie.isEmpty())c.setRequestProperty("Cookie",page.cookie);c.setRequestProperty("X-Requested-With","XMLHttpRequest");c.setRequestProperty("Content-Type","application/x-www-form-urlencoded; charset=UTF-8");byte[] b=form(data).getBytes(StandardCharsets.UTF_8);c.setFixedLengthStreamingMode(b.length);try(OutputStream o=c.getOutputStream()){o.write(b);}int status=c.getResponseCode();page.cookie=captureCookies(page.cookie,c);String result=body(c),value=acwCookie(result);lastChallenge=result;if(!value.isEmpty()){page.cookie=mergeCookie(page.cookie,"acw_sc__v2",value);continue;}if(isWafChallengePage(result))throw new UserVerificationRequiredException(page.url);if(status==429||status==503)throw new PageRateLimitedException("HTTP "+status);if(status>=300)throw new IOException("目录接口 HTTP "+status);return result;}finally{trackConnection(c,false);}}IOException challenge=acwChallengeFailure(lastChallenge,page.url,url);if(challenge!=null)throw challenge;throw new IOException("蓝奏 ACW 验证未完成");}}
+    static String post(String url,Map<String,String> data,DirectLink page,long deadline,String userAgent,boolean lenientTls)throws Exception{synchronized(page){String lastChallenge="";for(int round=0;round<3;round++){if(Thread.currentThread().isInterrupted())throw new InterruptedException();checkDeadline(deadline);HttpURLConnection c=openHttp(new URL(url),lenientTls);trackConnection(c,true);try{applyTimeouts(c,deadline);c.setInstanceFollowRedirects(false);c.setDoOutput(true);c.setRequestMethod("POST");applyAjaxHeaders(c,firstNonEmpty(page.requestUserAgent,userAgent));c.setRequestProperty("Referer",page.url);c.setRequestProperty("Origin",origin(page.url));if(!page.cookie.isEmpty())c.setRequestProperty("Cookie",page.cookie);c.setRequestProperty("X-Requested-With","XMLHttpRequest");c.setRequestProperty("Content-Type","application/x-www-form-urlencoded; charset=UTF-8");byte[] b=form(data).getBytes(StandardCharsets.UTF_8);c.setFixedLengthStreamingMode(b.length);try(OutputStream o=c.getOutputStream()){o.write(b);}int status=c.getResponseCode();page.cookie=captureCookies(page.cookie,c);String result=body(c),value=acwCookie(result);lastChallenge=result;if(!value.isEmpty()){page.cookie=mergeCookie(page.cookie,"acw_sc__v2",value);continue;}if(isWafChallengePage(result)){markChallengedOrigin(page.url);throw new UserVerificationRequiredException(page.url);}if(status==429||status==503)throw new PageRateLimitedException("HTTP "+status);if(status>=300)throw new IOException("目录接口 HTTP "+status);return result;}finally{trackConnection(c,false);}}IOException challenge=acwChallengeFailure(lastChallenge,page.url,url);if(challenge!=null){markChallengedOrigin(page.url);throw challenge;}throw new IOException("蓝奏 ACW 验证未完成");}}
   static void trackConnection(HttpURLConnection connection,boolean open){ConnectionTracker tracker=SEARCH_CONNECTIONS.get();if(tracker!=null){if(open)tracker.opened(connection);else tracker.closed(connection);}}
   static void checkHttpCancelled()throws InterruptedException{ConnectionTracker tracker=SEARCH_CONNECTIONS.get();if(Thread.currentThread().isInterrupted()||tracker!=null&&tracker.isCancelled())throw new InterruptedException();}
   static String captureCookies(String existing,HttpURLConnection connection){LinkedHashMap<String,String> values=cookieValues(existing);mergeSetCookies(values,connection.getHeaderFields());return cookieHeader(values);}

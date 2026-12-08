@@ -161,12 +161,18 @@ final class SegmentDownloader {
     ExecutorService pool=Executors.newFixedThreadPool(workers,r->{Thread t=new Thread(r,"lanzou-probe");t.setDaemon(true);return t;});
     CompletionService<Probe> completed=new ExecutorCompletionService<>(pool);
     for(String candidate:candidates)completed.submit(()->probe(candidate));
-    long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(6500);
+    long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(4000),firstSuccessAt=0L;
     try{
       for(int i=0;i<candidates.size();i++){
-        long remaining=deadline-System.nanoTime();if(remaining<=0)break;
-        Future<Probe> task=completed.poll(remaining,TimeUnit.NANOSECONDS);if(task==null)break;
-        try{Probe result=task.get();if(result!=null&&result.total>0)found.add(result);}catch(ExecutionException ignored){}
+        long now=System.nanoTime();
+        // Start as soon as one trusted mirror answers; give the others a short grace only so a
+        // much faster mirror can still win, instead of always waiting for the slowest probe.
+        if(firstSuccessAt>0L&&now-firstSuccessAt>=TimeUnit.MILLISECONDS.toNanos(350))break;
+        long wait=deadline-now;
+        if(firstSuccessAt>0L)wait=Math.min(wait,firstSuccessAt+TimeUnit.MILLISECONDS.toNanos(350)-now);
+        if(wait<=0L)break;
+        Future<Probe> task=completed.poll(wait,TimeUnit.NANOSECONDS);if(task==null)break;
+        try{Probe result=task.get();if(result!=null&&result.total>0){found.add(result);if(firstSuccessAt==0L)firstSuccessAt=System.nanoTime();}}catch(ExecutionException ignored){}
       }
     }catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
     finally{pool.shutdownNow();}
@@ -177,18 +183,18 @@ final class SegmentDownloader {
   private Probe probe(String url){
     HttpURLConnection connection=null;
     try{
-      long started=System.nanoTime();connection=open(url,"bytes=0-131071",true,3500,4500);
+      long started=System.nanoTime();connection=open(url,"bytes=0-32767",true,1800,2500);
       int code=connection.getResponseCode();
       if(code!=200&&code!=206)return null;
       rejectHtml(connection);
       String range=connection.getHeaderField("Content-Range");
       long total=code==206?contentRangeTotal(range):connection.getContentLengthLong();
       if(total<=0)return null;
-      long read=0;byte[] buffer=new byte[16384];
-      try(InputStream input=connection.getInputStream()){for(int count;(count=input.read(buffer))>0;){read+=count;if(read>=131072)break;}}
+      long read=0;byte[] buffer=new byte[8192];
+      try(InputStream input=connection.getInputStream()){for(int count;(count=input.read(buffer))>0;){read+=count;if(read>=32768)break;}}
       long elapsed=Math.max(1L,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));
       String finalUrl=connection.getURL()==null?url:connection.getURL().toString();
-      long bps=read*1000L/Math.max(80L,elapsed);
+      long bps=read*1000L/Math.max(60L,elapsed);
       return new Probe(url,finalUrl,connection.getContentType(),connection.getHeaderField("Content-Disposition"),total,bps,code==206&&range!=null);
     }catch(Exception ignored){return null;}
     finally{if(connection!=null)connection.disconnect();}

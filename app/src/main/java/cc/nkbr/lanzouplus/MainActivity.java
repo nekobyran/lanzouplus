@@ -529,7 +529,7 @@ public class MainActivity extends Activity {
     String safeVerificationCookie(String rawUrl){try{String target=rawUrl==null?"":rawUrl.trim();if(target.isEmpty())return"";android.webkit.CookieManager cookies=android.webkit.CookieManager.getInstance();cookies.flush();String cookie=cookies.getCookie(target);return cookie==null?"":cookie.trim();}catch(Throwable ignored){return"";}}
     void safeDestroyVerificationWebView(android.webkit.WebView web){if(web==null)return;if(verificationWebView!=null&&web!=verificationWebView)return;if(web==verificationWebView)verificationWebView=null;try{web.stopLoading();}catch(Throwable ignored){}try{web.setWebViewClient(null);web.setWebChromeClient(null);}catch(Throwable ignored){}try{android.view.ViewParent parent=web.getParent();if(parent instanceof ViewGroup)((ViewGroup)parent).removeView(web);}catch(Throwable ignored){}try{web.loadUrl("about:blank");}catch(Throwable ignored){}ui.postDelayed(()->{try{web.destroy();}catch(Throwable ignored){}},50);}
     void finishLanzouVerification(boolean success){finishLanzouVerification(success,false);}
-    void finishLanzouVerification(boolean success,boolean pageVerified){if(!verificationLaunching&&verificationDialog==null&&verificationWebView==null)return;verificationLaunching=false;verificationGeneration++;LanzouSliderVerification slider=verificationSlider;verificationSlider=null;if(slider!=null)try{slider.close();}catch(Throwable ignored){}android.webkit.WebView web=verificationWebView;verificationWebView=null;Dialog dialog=verificationDialog;verificationDialog=null;ArrayList<Runnable> retries=new ArrayList<>(pendingVerificationRetries);pendingVerificationRetries.clear();ArrayList<Runnable> verificationCancels=new ArrayList<>(pendingVerificationCancels);pendingVerificationCancels.clear();String target=firstNonEmpty(verificationTargetUrl,safeWebViewUrl(web)),current=safeWebViewUrl(web);verificationTargetUrl="";if(success&&pageVerified){importVerificationSessionCookie(current);importVerificationSessionCookie(target);}if(dialog!=null){dialog.setOnDismissListener(null);try{if(dialog.isShowing())dialog.dismiss();}catch(Throwable ignored){}}safeDestroyVerificationWebView(web);verificationBackground=false;if(verificationBackgroundHost!=null){removeFromParent(verificationBackgroundHost);verificationBackgroundHost=null;}if(activityClosing())return;if(success&&pageVerified){showNotice("滑动验证已完成，正在恢复原流程",false);for(Runnable pending:retries)if(pending!=null)ui.post(pending);}else{for(Runnable pending:verificationCancels)if(pending!=null)ui.post(pending);showNotice(success?"验证后的分享页尚未加载完成，请重试":verificationCancels.isEmpty()?"滑动验证未通过，本次流程保持暂停":"已取消滑动验证，相关下载已停止",true);}}
+    void finishLanzouVerification(boolean success,boolean pageVerified){if(!verificationLaunching&&verificationDialog==null&&verificationWebView==null)return;verificationLaunching=false;verificationGeneration++;LanzouSliderVerification slider=verificationSlider;verificationSlider=null;if(slider!=null)try{slider.close();}catch(Throwable ignored){}android.webkit.WebView web=verificationWebView;verificationWebView=null;Dialog dialog=verificationDialog;verificationDialog=null;ArrayList<Runnable> retries=new ArrayList<>(pendingVerificationRetries);pendingVerificationRetries.clear();ArrayList<Runnable> verificationCancels=new ArrayList<>(pendingVerificationCancels);pendingVerificationCancels.clear();String target=firstNonEmpty(verificationTargetUrl,safeWebViewUrl(web)),current=safeWebViewUrl(web);verificationTargetUrl="";if(success&&pageVerified){importVerificationSessionCookie(current);importVerificationSessionCookie(target);WafVerificationGate.rememberVerified(current);WafVerificationGate.rememberVerified(target);}if(dialog!=null){dialog.setOnDismissListener(null);try{if(dialog.isShowing())dialog.dismiss();}catch(Throwable ignored){}}safeDestroyVerificationWebView(web);verificationBackground=false;if(verificationBackgroundHost!=null){removeFromParent(verificationBackgroundHost);verificationBackgroundHost=null;}if(activityClosing())return;if(success&&pageVerified){showNotice("滑动验证已完成，正在恢复原流程",false);for(Runnable pending:retries)if(pending!=null)ui.post(pending);}else{for(Runnable pending:verificationCancels)if(pending!=null)ui.post(pending);showNotice(success?"验证后的分享页尚未加载完成，请重试":verificationCancels.isEmpty()?"滑动验证未通过，本次流程保持暂停":"已取消滑动验证，相关下载已停止",true);}}
     void acceptVerificationDownload(android.webkit.WebView web,String directUrl){if(!verificationLaunching||web!=verificationWebView||!(directUrl.startsWith("https://")||directUrl.startsWith("http://")))return;String target=verificationTargetUrl;long resolvedAt=System.currentTimeMillis();directResolver.remember(target,directUrl,resolvedAt);for(DownloadEntry entry:downloadEntries)if(!entry.stopRequested&&!entry.verificationUrl.isEmpty()&&entry.verificationUrl.equals(target))directResolver.remember(entry.shareUrl,directUrl,resolvedAt);importVerificationSessionCookie(safeWebViewUrl(web));importVerificationSessionCookie(target);finishLanzouVerification(true,true);}
     void importVerificationSessionCookie(String url){String cookie=safeVerificationCookie(url);if(url.isEmpty()||cookie.isEmpty())return;try{LanzouCore.importUserVerificationCookie(url,cookie);}catch(Throwable ignored){}}
     void scheduleLanzouVerificationCheck(){if(!verificationLaunching||verificationBackground)return;android.webkit.WebView web=verificationWebView;if(web==null||activityClosing()){finishLanzouVerification(false);return;}LanzouSliderVerification previous=verificationSlider;verificationSlider=null;if(previous!=null)try{previous.close();}catch(Throwable ignored){}final int generation=verificationGeneration;LanzouSliderVerification transaction=LanzouSliderVerification.foreground(web,System.nanoTime()+90L*1000000000L,passed->{if(!verificationLaunching||generation!=verificationGeneration)return;if(passed){LanzouCore.DirectLink page=verificationSlider==null?null:verificationSlider.verifiedPage();if(page!=null){page.cookie=safeVerificationCookie(page.url);LanzouCore.importUserVerificationPage(page);}finishLanzouVerification(true,true);}});verificationSlider=transaction;try{transaction.start();}catch(Throwable error){verificationSlider=null;try{transaction.close();}catch(Throwable ignored){}}}
@@ -1954,22 +1954,41 @@ LinearLayout buildIndexProgressCard(){LinearLayout card=new LinearLayout(this);c
   void postIndexProgressFrame(){ui.post(()->android.view.Choreographer.getInstance().postFrameCallback(frameTime->{int latestDone,latestTotal;String latestSource;boolean latestSuccess;synchronized(indexProgressUiLock){latestDone=pendingIndexUiDone;latestTotal=pendingIndexUiTotal;latestSource=pendingIndexUiSource;latestSuccess=pendingIndexUiSuccess;indexProgressUiPosted=false;}applyIndexProgress(latestDone,latestTotal,latestSource,latestSuccess);}));}
   void loadIndexFailureHistory(){
     if(core==null)return;
+    List<IndexEvent.Failure> imported=new ArrayList<>();
     try{
-      org.json.JSONArray values=new org.json.JSONArray(getSharedPreferences("search_index_failures",MODE_PRIVATE).getString("items","[]"));
-      List<IndexEvent.Failure> imported=new ArrayList<>();
-      List<Models.Source> sources=core.sources();
+      String raw=getSharedPreferences("search_index_failures",MODE_PRIVATE).getString("items","[]");
+      Object parsed=new org.json.JSONTokener(raw==null||raw.trim().isEmpty()?"[]":raw).nextValue();
+      org.json.JSONArray values=parsed instanceof org.json.JSONArray?(org.json.JSONArray)parsed:parsed instanceof org.json.JSONObject?((org.json.JSONObject)parsed).optJSONArray("items"):null;
+      if(values==null)values=new org.json.JSONArray();
+      List<Models.Source> sources;
+      try{sources=core.sources();}catch(Exception ignored){sources=java.util.Collections.emptyList();}
       long now=System.currentTimeMillis();
       for(int i=0;i<values.length();i++){
-        String label=values.optString(i,"").trim();if(label.isEmpty())continue;
-        boolean matched=false;
-        for(Models.Source source:sources)if(label.equals(source.title)){
-          String id=LanzouCore.sourceId(source);
-          imported.add(new IndexEvent.Failure(id,label,"",IndexEvent.STAGE_FINALIZE,1,0,"旧版记录：等待重新验证","legacy",true,now));matched=true;
+        Object row=values.opt(i);
+        String label="",source="",reason="";
+        if(row instanceof String)label=((String)row).trim();
+        else if(row instanceof org.json.JSONObject){
+          org.json.JSONObject object=(org.json.JSONObject)row;
+          source=object.optString("source","").trim();
+          label=firstNonEmpty(object.optString("label",""),object.optString("title",""),source,object.optString("sourceId","")).trim();
+          reason=object.optString("reason","").trim();
+        }else if(row!=null){
+          label=String.valueOf(row).trim();
         }
-        if(!matched)imported.add(new IndexEvent.Failure("legacy:"+label,label,"",IndexEvent.STAGE_FINALIZE,1,0,"旧记录没有对应来源，请重新导入来源","legacy-source-missing",false,now));
+        if(label.isEmpty())continue;
+        boolean matched=false;
+        for(Models.Source value:sources)if(label.equals(value.title)||(!source.isEmpty()&&source.equals(value.title))){
+          String id=LanzouCore.sourceId(value);
+          imported.add(new IndexEvent.Failure(id,value.title,"",IndexEvent.STAGE_FINALIZE,1,0,reason.isEmpty()?"旧版记录：等待重新验证":reason,"legacy",true,now));matched=true;break;
+        }
+        if(!matched)imported.add(new IndexEvent.Failure("legacy:"+label,label,"",IndexEvent.STAGE_FINALIZE,1,0,reason.isEmpty()?"旧记录没有对应来源，请重新导入来源":reason,"legacy-source-missing",false,now));
       }
       new IndexFailureStore(this).importLegacyFailures(imported,"search_index_failures","items");
-    }catch(org.json.JSONException|java.io.IOException error){showNotice("旧索引记录读取失败",true);}
+    }catch(Exception error){
+      // Legacy failure text is optional; a broken old ledger must not surface a startup error.
+      imported.clear();
+      try{getSharedPreferences("search_index_failures",MODE_PRIVATE).edit().remove("items").apply();}catch(Exception ignored){}
+    }
     refreshIndexFailuresLink();
   }
   void showIndexFailuresDialog(){java.util.List<IndexEvent.Failure> failures=core==null?java.util.Collections.emptyList():core.indexFailures();if(failures.isEmpty()){showNotice("当前没有记录到失败的索引项",false);return;}String[] labels=new String[failures.size()];for(int i=0;i<failures.size();i++)labels[i]=indexFailureLabel(failures.get(i));AlertDialog dialog=new AlertDialog.Builder(this).setTitle("索引失败项 · "+failures.size()).setItems(labels,(d,which)->showIndexFailureActions(failures.get(which))).setNeutralButton("复制诊断",(d,w)->copyIndexFailureDiagnostic(failures)).setNegativeButton("清除记录",(d,w)->clearIndexFailures()).setPositiveButton("重试全部",(d,w)->retryIndexFailures(failures,false)).create();showRounded(dialog);}
@@ -2159,7 +2178,7 @@ LinearLayout buildIndexProgressCard(){LinearLayout card=new LinearLayout(this);c
 
   boolean builtInSourceCategory(String name){return "全部".equals(name)||SourceCategories.builtIn(name);}
   boolean sourceInBuiltInCategory(Models.Source source,String name){return "全部".equals(name)||SourceCategories.matches(source.categories,Collections.singletonList(name));}
-  void loadSourceCategories(){if(sourcePageSources!=null)rebuildCategoryMemberships(sourcePageSources);sourceMetadataIo.execute(()->{try{core.migrateLegacySourceCategories();List<Models.Source> values=core.knownCategorySources();LinkedHashMap<String,LinkedHashSet<String>> labels=categoryMemberships(values);runOnUiThread(()->{sourceCategories.clear();sourceCategories.putAll(labels);if(homeCategoryPicker!=null){homeScopeSelection.refreshLabel();}});}catch(Exception failure){runOnUiThread(()->showNotice("分类读取失败："+friendlyError(failure),true));}});}
+  void loadSourceCategories(){if(sourcePageSources!=null)rebuildCategoryMemberships(sourcePageSources);sourceMetadataIo.execute(()->{try{try{core.migrateLegacySourceCategories();}catch(Exception ignored){}List<Models.Source> values;try{values=core.knownCategorySources();}catch(Exception cacheError){values=core.sources();}LinkedHashMap<String,LinkedHashSet<String>> labels=categoryMemberships(values);runOnUiThread(()->{sourceCategories.clear();sourceCategories.putAll(labels);if(homeCategoryPicker!=null){homeScopeSelection.refreshLabel();}});}catch(Exception failure){runOnUiThread(()->{if(!activityClosing())showNotice("分类读取失败："+friendlyError(failure),true);});}});}
 
   void persistSourceCategories(){
     LinkedHashMap<String,LinkedHashSet<String>> snapshot=new LinkedHashMap<>();

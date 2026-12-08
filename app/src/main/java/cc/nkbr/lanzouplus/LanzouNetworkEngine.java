@@ -339,13 +339,15 @@ abstract class LanzouNetworkEngine {
     try{
       URL url=new URL(page.url);String host=completeLanzouHostAlias(url.getHost());
       if(!LANZOU_HOST.matcher(host).matches())return;
-      if(page.requestUserAgent!=null&&!page.requestUserAgent.isEmpty())USER_VERIFICATION_AGENTS.put(host,page.requestUserAgent);
+      if(page.requestUserAgent!=null&&!page.requestUserAgent.isEmpty()){USER_VERIFICATION_AGENTS.put(host,page.requestUserAgent);persistVerificationValue(VERIFICATION_AGENT_PREFIX+host,page.requestUserAgent);}
       importUserVerificationCookie(page.url,page.cookie);
       clearChallengedOrigin(page.url);
+      WafVerificationGate.rememberVerified(page.url);
       BROWSER_PAGE_CACHE.put(browserCacheKey(page.url,page.requestUserAgent),copyPage(page));
     }catch(java.net.MalformedURLException error){return;}
   }
   static String verifiedUserAgent(String rawUrl,String requested){
+    ensureVerificationMemoryLoaded();
     try{String value=USER_VERIFICATION_AGENTS.get(completeLanzouHostAlias(new URL(rawUrl).getHost()));return value==null?requested:value;}
     catch(java.net.MalformedURLException error){return requested;}
   }

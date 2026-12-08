@@ -245,9 +245,9 @@ final class StaticIndexStore {
       }else{
         readTopLevelMembers(reader,header,items);
       }
-      if(!pureArray&&!items.isEmpty()&&header.indexOf("\"entries\"")>=0){
-        int marker=header.lastIndexOf("\"entries\"");
-        header.setLength(marker);
+      if(!pureArray&&!items.isEmpty()){
+        int marker=lastEntryKeyMarker(header);
+        if(marker>=0)header.setLength(marker);
       }
       String title="";
       long builtAt=file.lastModified();
@@ -282,6 +282,18 @@ final class StaticIndexStore {
     }
   }
 
+  private static boolean isEntryKey(String token){return "entries".equals(token)||"items".equals(token)||"list".equals(token)||"rows".equals(token);}
+
+  /** The metadata prefix ends at whichever entry-array key this legacy file used. */
+  private static int lastEntryKeyMarker(StringBuilder header){
+    int marker=-1;
+    for(String key:new String[]{"\"entries\"","\"items\"","\"list\"","\"rows\""}){
+      int at=header.lastIndexOf(key);
+      if(at>marker)marker=at;
+    }
+    return marker;
+  }
+
   private static int skipWhitespace(BufferedReader reader)throws IOException{
     for(int c; (c=reader.read())>=0; )if(!Character.isWhitespace((char)c))return c;
     return -1;
@@ -302,7 +314,7 @@ final class StaticIndexStore {
         else if(ch=='"'){
           inString=false;
           String token=header.substring(stringStart+1,header.length()-1);
-          if(expectKey&&"entries".equals(token)&&nextNonSpaceIsArray(reader)){
+          if(expectKey&&isEntryKey(token)&&nextNonSpaceIsArray(reader)){
             header.setLength(stringStart-1);
             readEntriesArray(reader,items);
             return;

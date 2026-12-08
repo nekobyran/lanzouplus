@@ -158,10 +158,35 @@ final class MarketRepositoryClient {
   synchronized Document cached(String raw)throws Exception{
     File file=cacheFile(raw);if(!file.isFile())return null;
     String key=file.getName();if(memory.containsKey(key)&&Objects.equals(modified.get(key),file.lastModified()))return memory.get(key);
-    JSONObject value=new JSONObject(new String(read(file,CACHE_LIMIT),StandardCharsets.UTF_8));
-    String sourceJson=value.getString("sourceJson");
-    boolean sourcesLoaded=value.getBoolean("sourcesLoaded");
-    Document result=new Document(value.getString("githubUrl"),value.getString("rawRoot"),value.optString("ownerAvatar"),new MarketRepository(value.getJSONObject("metadata")),sourceJson,"",sourcesLoaded,value.getLong("checkedAt"));memory.put(key,result);modified.put(key,file.lastModified());return result;
+    try{
+      JSONObject value=new JSONObject(new String(read(file,CACHE_LIMIT),StandardCharsets.UTF_8));
+      String githubUrl=value.optString("githubUrl",MarketRepository.canonicalUrl(raw)).trim();
+      if(!githubUrl.startsWith("https://github.com/"))return null;
+      String root=value.optString("rawRoot","").trim();
+      String sourceJson=value.optString("sourceJson",value.optString("sources",""));
+      boolean sourcesLoaded=value.has("sourcesLoaded")?value.optBoolean("sourcesLoaded",true):!sourceJson.trim().isEmpty();
+      JSONObject metadata=value.optJSONObject("metadata");
+      if(metadata==null)metadata=new JSONObject();
+      // Cache rows from earlier 2.x builds may predate schema/name/version fields. They are
+      // still useful for category listing, so normalise the envelope instead of failing.
+      if(!metadata.has("schema"))metadata.put("schema",1);
+      if(!metadata.has("name")||metadata.optString("name","").trim().isEmpty()){
+        String identity=githubUrl.substring("https://github.com/".length());
+        int slash=identity.indexOf('/');
+        metadata.put("name",slash>0?identity.substring(slash+1):identity);
+      }
+      String version=metadata.optString("version","").trim(),mode=metadata.optString("versionMode","").trim();
+      if(version.isEmpty()){version="0";mode="integer";}
+      else if(!MarketRepository.isVersionMode(mode)||!MarketRepository.matchesVersion(mode,version)){
+        String detected=MarketRepository.detectedVersionMode(version);
+        if(detected==null){version="0";mode="integer";}else mode=detected;
+      }
+      metadata.put("version",version).put("versionMode",mode);
+      Document result=new Document(githubUrl,root,value.optString("ownerAvatar"),new MarketRepository(metadata),sourceJson,"",sourcesLoaded,value.optLong("checkedAt",file.lastModified()));
+      memory.put(key,result);modified.put(key,file.lastModified());return result;
+    }catch(Exception legacyCacheError){
+      memory.remove(key);modified.remove(key);return null;
+    }
   }
 
   Document load(String raw,boolean force)throws Exception{
@@ -361,7 +386,10 @@ final class MarketRepositoryClient {
     File file=cacheFile(value.githubUrl);if(!directory.isDirectory()&&!directory.mkdirs())throw new IOException("无法创建仓库缓存目录");
     File temp=new File(directory,file.getName()+".tmp");
     try(FileOutputStream output=new FileOutputStream(temp)){output.write(value.json().toString().getBytes(StandardCharsets.UTF_8));}
-    if(!temp.renameTo(file))throw new IOException("无法保存仓库缓存");
+    if(!temp.renameTo(file)){
+      try{java.nio.file.Files.move(temp.toPath(),file.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);}
+      catch(Exception error){throw new IOException("无法写入仓库缓存",error);}
+    }
     memory.put(file.getName(),value);modified.put(file.getName(),file.lastModified());
   }
 

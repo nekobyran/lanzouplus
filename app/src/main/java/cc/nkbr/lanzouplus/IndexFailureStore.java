@@ -338,18 +338,19 @@ final class IndexFailureStore {
    * is never overwritten and the legacy key is cleared after a successful import.</p>
    */
   int importLegacyFailures(java.util.Collection<IndexEvent.Failure> imported, String legacyPrefs, String legacyKey) {
-    if (imported == null || imported.isEmpty()) return 0;
     int added = 0;
     synchronized (lock) {
       ensureLoadedLocked();
-      if (!records.isEmpty()) return 0;
-      for (IndexEvent.Failure failure : imported) {
-        records.put(recordKey(failure), failure);
-        added++;
+      if (records.isEmpty() && imported != null) {
+        for (IndexEvent.Failure failure : imported) {
+          records.put(recordKey(failure), failure);
+          added++;
+        }
+        if (added > 0) persistLocked();
       }
-      if (added > 0) persistLocked();
     }
-    if (added > 0) appContext.getSharedPreferences(legacyPrefs, Context.MODE_PRIVATE).edit().remove(legacyKey).commit();
+    // The legacy text has been consumed whether or not the current ledger was empty.
+    appContext.getSharedPreferences(legacyPrefs, Context.MODE_PRIVATE).edit().remove(legacyKey).commit();
     return added;
   }
 

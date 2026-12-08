@@ -75,6 +75,41 @@ final class LanzouCore extends LanzouNetworkEngine {
     private static volatile int configuredCompositeHydrationWorkers=0;
   private static final ConcurrentHashMap<String,String> USER_VERIFICATION_COOKIES=new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String,String> USER_VERIFICATION_AGENTS=new ConcurrentHashMap<>();
+  private static final String VERIFICATION_PREFS="verification-v1";
+  static final String VERIFICATION_COOKIE_PREFIX="cookie:",VERIFICATION_AGENT_PREFIX="agent:",CHALLENGED_PREFIX="challenged:";
+  private static volatile boolean VERIFICATION_MEMORY_LOADED;
+  private static final Object VERIFICATION_MEMORY_LOCK=new Object();
+
+  /** Cookies, agents and challenged sites survive process death; losing them recreates the WAF. */
+  static void ensureVerificationMemoryLoaded(){
+    if(VERIFICATION_MEMORY_LOADED)return;
+    synchronized(VERIFICATION_MEMORY_LOCK){
+      if(VERIFICATION_MEMORY_LOADED)return;
+      VERIFICATION_MEMORY_LOADED=true;
+      Context context=appContext;
+      if(context==null){VERIFICATION_MEMORY_LOADED=false;return;}
+      try{
+        for(Map.Entry<String,?> entry:context.getSharedPreferences(VERIFICATION_PREFS,Context.MODE_PRIVATE).getAll().entrySet()){
+          String key=entry.getKey()==null?"":entry.getKey(),value=entry.getValue() instanceof String?(String)entry.getValue():"";
+          if(value.isEmpty())continue;
+          if(key.startsWith(VERIFICATION_COOKIE_PREFIX))USER_VERIFICATION_COOKIES.putIfAbsent(key.substring(VERIFICATION_COOKIE_PREFIX.length()),value);
+          else if(key.startsWith(VERIFICATION_AGENT_PREFIX))USER_VERIFICATION_AGENTS.putIfAbsent(key.substring(VERIFICATION_AGENT_PREFIX.length()),value);
+          else if(key.startsWith(CHALLENGED_PREFIX)){
+            String origin=key.substring(CHALLENGED_PREFIX.length());
+            try{CHALLENGED_ORIGINS.putIfAbsent(origin,Long.parseLong(value));}catch(NumberFormatException ignored){}
+          }
+        }
+      }catch(Throwable ignored){}
+    }
+  }
+  static void persistVerificationValue(String key,String value){
+    Context context=appContext;if(context==null||key==null||key.isEmpty())return;
+    try{context.getSharedPreferences(VERIFICATION_PREFS,Context.MODE_PRIVATE).edit().putString(key,value).apply();}catch(Throwable ignored){}
+  }
+  private static void removeVerificationValue(String key){
+    Context context=appContext;if(context==null||key==null||key.isEmpty())return;
+    try{context.getSharedPreferences(VERIFICATION_PREFS,Context.MODE_PRIVATE).edit().remove(key).apply();}catch(Throwable ignored){}
+  }
 
         static String[] baseOrigins(){return LANZOU_BASE_ORIGINS.clone();}
     static String publicBaseOriginProbeUrl(){return PUBLIC_BASE_ORIGIN_PROBE_URL;}
@@ -266,13 +301,13 @@ final class LanzouCore extends LanzouNetworkEngine {
      * that the WAF passed; callers must validate the resulting share/listing page
      * before clearing the site's challenged state.
      */
-    static void importUserVerificationCookie(String rawUrl,String cookie){try{URL url=new URL(rawUrl==null?"":rawUrl.trim());String host=completeLanzouHostAlias(url.getHost());String value=cookie==null?"":cookie.trim();if(host.isEmpty()||!LANZOU_HOST.matcher(host).matches()||value.isEmpty())return;USER_VERIFICATION_COOKIES.put(host,value);String site=lanzouSiteCookieKey(host);if(!site.isEmpty()&&!site.equals(host))USER_VERIFICATION_COOKIES.put(site,value);}catch(Exception ignored){}}
-    static String userVerificationCookie(String rawUrl){try{URL url=new URL(rawUrl);return mergeCookieHeaders(mergeCookieHeaders(verificationCookieForHost(url.getHost()),webViewCookieForUrl(rawUrl)),solvedAcwCookieForHost(url.getHost()));}catch(Exception ignored){return"";}}
+    static void importUserVerificationCookie(String rawUrl,String cookie){try{ensureVerificationMemoryLoaded();URL url=new URL(rawUrl==null?"":rawUrl.trim());String host=completeLanzouHostAlias(url.getHost());String value=cookie==null?"":cookie.trim();if(host.isEmpty()||!LANZOU_HOST.matcher(host).matches()||value.isEmpty())return;USER_VERIFICATION_COOKIES.put(host,value);persistVerificationValue(VERIFICATION_COOKIE_PREFIX+host,value);String site=lanzouSiteCookieKey(host);if(!site.isEmpty()&&!site.equals(host)){USER_VERIFICATION_COOKIES.put(site,value);persistVerificationValue(VERIFICATION_COOKIE_PREFIX+site,value);}}catch(Exception ignored){}}
+    static String userVerificationCookie(String rawUrl){try{ensureVerificationMemoryLoaded();URL url=new URL(rawUrl);return mergeCookieHeaders(mergeCookieHeaders(verificationCookieForHost(url.getHost()),webViewCookieForUrl(rawUrl)),solvedAcwCookieForHost(url.getHost()));}catch(Exception ignored){return"";}}
     private static final ConcurrentHashMap<String,String> SOLVED_ACW_COOKIES=new ConcurrentHashMap<>();
         private static void rememberSolvedAcwCookie(String rawUrl,String name,String value){try{String host=completeLanzouHostAlias(new URL(rawUrl).getHost());if(host.isEmpty()||name==null||name.isEmpty()||value==null||value.isEmpty())return;String cookie=name+"="+value;String existing=SOLVED_ACW_COOKIES.get(host);SOLVED_ACW_COOKIES.put(host,mergeCookieHeaders(existing==null?"":existing,cookie));String site=lanzouSiteCookieKey(host);if(!site.isEmpty()&&!site.equals(host)){String shared=SOLVED_ACW_COOKIES.get(site);SOLVED_ACW_COOKIES.put(site,mergeCookieHeaders(shared==null?"":shared,cookie));}}catch(Exception ignored){}}
   static void rememberSolvedAcwCookies(String rawUrl,String cookies){if(cookies==null||cookies.isEmpty())return;for(Map.Entry<String,String> entry:cookieValues(cookies).entrySet()){String name=entry.getKey();if(name.equals("acw_tc")||name.equals("cdn_sec_tc")||name.equals("acw_sc__v2"))rememberSolvedAcwCookie(rawUrl,name,entry.getValue());}}
         static String solvedAcwCookieForHost(String rawHost){String host=completeLanzouHostAlias(rawHost);if(host.isEmpty())return"";return mergeCookieHeaders(SOLVED_ACW_COOKIES.getOrDefault(lanzouSiteCookieKey(host),""),SOLVED_ACW_COOKIES.getOrDefault(host,""));}
-        static String verificationCookieForHost(String rawHost){String host=completeLanzouHostAlias(rawHost);if(host.isEmpty())return"";String exact=USER_VERIFICATION_COOKIES.get(host),site=USER_VERIFICATION_COOKIES.get(lanzouSiteCookieKey(host));String web=webViewCookieForUrl("https://"+host+"/");return mergeCookieHeaders(mergeCookieHeaders(site==null?"":site,exact==null?"":exact),web);}
+        static String verificationCookieForHost(String rawHost){ensureVerificationMemoryLoaded();String host=completeLanzouHostAlias(rawHost);if(host.isEmpty())return"";String exact=USER_VERIFICATION_COOKIES.get(host),site=USER_VERIFICATION_COOKIES.get(lanzouSiteCookieKey(host));String web=webViewCookieForUrl("https://"+host+"/");return mergeCookieHeaders(mergeCookieHeaders(site==null?"":site,exact==null?"":exact),web);}
     static String lanzouSiteCookieKey(String host){String value=completeLanzouHostAlias(host);if(value.isEmpty())return"";String[] parts=value.split("\\.");if(parts.length<2)return value;return parts[parts.length-2]+"."+parts[parts.length-1];}
     private static String webViewCookieForUrl(String rawUrl){try{String target=rawUrl==null?"":rawUrl.trim();if(target.isEmpty())return"";URL url=new URL(target);String host=completeLanzouHostAlias(url.getHost());if(host.isEmpty()||!LANZOU_HOST.matcher(host).matches())return"";android.webkit.CookieManager manager=android.webkit.CookieManager.getInstance();String cookie=manager.getCookie(target);if(cookie==null||cookie.trim().isEmpty())return"";return cookie.trim();}catch(Throwable ignored){return"";}}
     static String mergeCookieHeaders(String first,String second){LinkedHashMap<String,String> values=cookieValues(first);values.putAll(cookieValues(second));return cookieHeader(values);}
@@ -295,10 +330,10 @@ final class LanzouCore extends LanzouNetworkEngine {
 
         private static long routeAttemptDeadline(long outerDeadline){long now=System.nanoTime(),perRoute=now+TimeUnit.MILLISECONDS.toNanos(METADATA_BROWSE_TIMEOUT_MS);if(outerDeadline==NO_DEADLINE||outerDeadline<=now)return perRoute;return Math.min(outerDeadline,perRoute);}
     /** Search keeps per-source latency flat: bound the origin/UA fan-out instead of replaying the whole pool per source. */
-    private static int searchRouteAttemptCap(int routeCount){if(routeCount<=1)return Math.max(1,routeCount);int processors=Math.max(1,Runtime.getRuntime().availableProcessors());int cap=Math.max(2,Math.min(processors,1+processors/2));return Math.min(routeCount,cap);}
-    /** Consecutive verification pages mean the client is being fingerprinted; stop burning routes and rotate to the next source. */
-    private static int searchRouteChallengeLimit(){int processors=Math.max(1,Runtime.getRuntime().availableProcessors());return Math.max(1,Math.min(3,processors/4));}
-    private static long searchRouteTimeoutMillis(){int workers=Math.max(1,adaptiveNetworkWorkers(Integer.MAX_VALUE));return Math.max(1200L,Math.min(METADATA_BROWSE_TIMEOUT_MS,600L+workers*20L));}
+    private static int searchRouteAttemptCap(int routeCount){if(routeCount<=1)return Math.max(1,routeCount);int processors=Math.max(1,Runtime.getRuntime().availableProcessors());int cap=Math.max(3,Math.min(processors,1+processors/2));return Math.min(routeCount,cap);}
+    /** One challenged mirror says nothing about the other site families, so keep trying them. */
+    private static int searchRouteChallengeLimit(){int processors=Math.max(1,Runtime.getRuntime().availableProcessors());return Math.max(2,Math.min(4,processors/2));}
+    private static long searchRouteTimeoutMillis(){int workers=Math.max(1,adaptiveSearchHttpWorkers(Integer.MAX_VALUE));return Math.max(2200L,Math.min(4200L,1600L+workers*80L));}
     private static long searchRouteDeadline(long outerDeadline){long now=System.nanoTime(),perRoute=now+TimeUnit.MILLISECONDS.toNanos(searchRouteTimeoutMillis());if(outerDeadline==NO_DEADLINE||outerDeadline<=now)return perRoute;return Math.min(outerDeadline,perRoute);}
   static long directLearnedRouteDeadline(long outerDeadline){int workers=Math.max(1,adaptiveNetworkWorkers(Integer.MAX_VALUE));long timeout=Math.max(900L,Math.min(1600L,450L+workers*10L)),now=System.nanoTime(),fast=now+TimeUnit.MILLISECONDS.toNanos(timeout);if(outerDeadline==NO_DEADLINE||outerDeadline<=now)return fast;return Math.min(outerDeadline,fast);}
   private static final int RULE_LIMIT=8*1024*1024;
@@ -703,8 +738,8 @@ final class LanzouCore extends LanzouNetworkEngine {
       if(interrupted)throw new InterruptedException();synchronized(resultLock){return new ArrayList<>(out);}
     }
         private boolean stopped(SourceSearchState state){return cancelled||closed.get()||!state.active||isSearchCancelled(progress);}
-        private int activeLimitLocked(){return options.concurrency>0?Math.max(1,Math.min(total,options.concurrency)):Math.max(1,Math.max(adaptiveSearchActiveWorkers(0,total),adaptiveNetworkWorkers(total)));}
-        private int httpLimitLocked(){return options.concurrency>0?options.concurrency:adaptiveNetworkWorkers(Math.max(1,activeLimitLocked()+matchedCompositeLeafCount));}
+        private int activeLimitLocked(){int requested=options.concurrency>0?Math.min(options.concurrency,64):0;return requested>0?Math.max(1,Math.min(total,requested)):Math.max(1,Math.min(total,adaptiveSearchHttpWorkers(Math.max(1,total))));}
+        private int httpLimitLocked(){int requested=options.concurrency>0?Math.min(options.concurrency,64):0;return requested>0?requested:adaptiveSearchHttpWorkers(Math.max(1,activeLimitLocked()+matchedCompositeLeafCount));}
         private int activeCeilingLocked(){return Math.max(1,Math.min(total,activeLimitLocked()));}
         private int readyLimitLocked(){return Math.max(1,Math.min(activeLimitLocked(),httpLimitLocked()));}
                 private long directoryProbeTimeoutMillis(){if(options.untilLastPage||total<1000)return SOURCE_PROBE_TIMEOUT_MS;int http=Math.max(1,httpLimitLocked());return Math.max(380L,Math.min(950L,260L+http*6L));}
@@ -814,8 +849,12 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   List<Models.Source> knownCategorySources()throws IOException{
     List<Models.Source> out=new ArrayList<>(sources());
-    try{for(Models.Source source:new ArrayList<>(out))if(source.kind==Models.SOURCE_REPOSITORY)out.addAll(cachedRepositorySources(source));}
-    catch(Exception error){throw new IOException("仓库缓存读取失败",error);}return out;
+    for(Models.Source source:new ArrayList<>(out)){
+      if(source.kind!=Models.SOURCE_REPOSITORY)continue;
+      // One legacy or half-written repository cache must not blank the category UI.
+      try{out.addAll(cachedRepositorySources(source));}catch(Exception ignored){}
+    }
+    return out;
   }
 
   private void persistClassifiedSource(Models.Source source)throws Exception{
@@ -1168,25 +1207,64 @@ final class LanzouCore extends LanzouNetworkEngine {
     synchronized(USER_SOURCE_LOCK){
       SharedPreferences legacy=context.getSharedPreferences("source_categories",Context.MODE_PRIVATE);
       if(legacy.getBoolean("stored_in_source_v2",false))return;
-      JSONArray groups=new JSONArray(legacy.getString("items","[]"));List<Models.Source> values=sources();
+      JSONArray groups=legacyGroups(legacy.getString("items",""));
+      List<Models.Source> values=sources();
+      boolean complete=true;
       for(Models.Source source:values){
         boolean changed=false;
-        for(int i=0;i<groups.length();i++){
-          JSONObject group=groups.getJSONObject(i);String category=SourceCategories.name(group.getString("name"));
-          if(category.isEmpty()||SourceCategories.builtIn(category))continue;
-          JSONArray ids=group.optJSONArray("ids");if(ids==null)ids=group.optJSONArray("urls");if(ids==null)continue;
-          for(int j=0;j<ids.length();j++){
-            String id=ids.getString(j);
-            if(id.equals(sourceId(source))){source.categories.add(category);changed=true;}
-            for(Models.SourceMember member:source.members)if(id.equals(source.id+LOCAL_NODE_MARKER+member.id)){
-              member.categories.add(category);changed=true;
+        try{
+          for(int i=0;i<groups.length();i++){
+            JSONObject group=groups.optJSONObject(i);
+            if(group==null)continue;
+            String category=SourceCategories.name(firstNonEmpty(group.optString("name"),group.optString("label"),group.optString("title")));
+            if(category.isEmpty()||SourceCategories.builtIn(category))continue;
+            JSONArray ids=group.optJSONArray("ids");
+            if(ids==null)ids=group.optJSONArray("urls");
+            if(ids==null)ids=group.optJSONArray("members");
+            if(ids==null)continue;
+            for(int j=0;j<ids.length();j++){
+              Object raw=ids.opt(j);
+              String id=raw instanceof String?((String)raw).trim():raw==null||raw==JSONObject.NULL?"":String.valueOf(raw).trim();
+              if(id.isEmpty())continue;
+              if(id.equals(sourceId(source))&&!source.categories.contains(category)){source.categories.add(category);changed=true;}
+              for(Models.SourceMember member:source.members)if(id.equals(source.id+LOCAL_NODE_MARKER+member.id)&&!member.categories.contains(category)){
+                member.categories.add(category);changed=true;
+              }
             }
           }
+          if(changed){normalizeSourceCategories(source);storeUserSourceLocked(source);touchSourceRevisionLocked(sourceId(source));}
+        }catch(Exception sourceError){
+          // Keep the remaining sources readable; the migration is retried on the next launch.
+          complete=false;
         }
-        if(changed){normalizeSourceCategories(source);storeUserSourceLocked(source);touchSourceRevisionLocked(sourceId(source));}
       }
-      if(!legacy.edit().putBoolean("stored_in_source_v2",true).commit())throw new IOException("分类迁移状态保存失败");
+      if(complete)legacy.edit().putBoolean("stored_in_source_v2",true).apply();
     }
+  }
+
+  /** Accepts the array shape, a JSON string that contains an array, and the older map shape. */
+  private static JSONArray legacyGroups(String raw){
+    String text=raw==null?"":raw.trim();
+    if(text.isEmpty())return new JSONArray();
+    try{
+      Object parsed=new JSONTokener(text).nextValue();
+      if(parsed instanceof JSONArray)return (JSONArray)parsed;
+      if(parsed instanceof JSONObject){
+        JSONObject object=(JSONObject)parsed;
+        JSONArray nested=object.optJSONArray("items");
+        if(nested!=null)return nested;
+        nested=object.optJSONArray("groups");
+        if(nested!=null)return nested;
+        JSONArray converted=new JSONArray();
+        for(Iterator<String> keys=object.keys();keys.hasNext();){
+          String key=keys.next();
+          JSONArray ids=object.optJSONArray(key);
+          converted.put(new JSONObject().put("name",key).put("ids",ids==null?new JSONArray():ids));
+        }
+        return converted;
+      }
+    }catch(Exception ignored){}
+    return new JSONArray();
   }
 
   private List<Models.Source> sources(Set<String> removed) throws IOException {
@@ -1400,7 +1478,9 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static byte uaBit(byte ua){return(byte)(1<<(ua&7));}
   private static int templateInitial(byte ua,byte template,byte peerTemplate){if(template==TEMPLATE_CLASSIC)return uaIsDesktop(ua)?CLASSIC_DESKTOP_INITIAL_PAGE_INTERVAL_MS:CLASSIC_ANDROID_INITIAL_PAGE_INTERVAL_MS;if(template==TEMPLATE_MINIMAL){if(uaIsDesktop(ua))return MINIMAL_DESKTOP_INITIAL_PAGE_INTERVAL_MS;return peerTemplate==TEMPLATE_MINIMAL?MINIMAL_ANDROID_INITIAL_PAGE_INTERVAL_MS:CLASSIC_REFLOW_ANDROID_INITIAL_PAGE_INTERVAL_MS;}return UNKNOWN_INITIAL_PAGE_INTERVAL_MS;}
   private static int templateNext(byte ua,byte template,byte peerTemplate){if(template==TEMPLATE_CLASSIC)return uaIsDesktop(ua)?CLASSIC_DESKTOP_NEXT_PAGE_INTERVAL_MS:CLASSIC_ANDROID_NEXT_PAGE_INTERVAL_MS;if(template==TEMPLATE_MINIMAL){if(uaIsDesktop(ua))return MINIMAL_DESKTOP_NEXT_PAGE_INTERVAL_MS;return peerTemplate==TEMPLATE_MINIMAL?MINIMAL_ANDROID_NEXT_PAGE_INTERVAL_MS:CLASSIC_REFLOW_ANDROID_NEXT_PAGE_INTERVAL_MS;}return UNKNOWN_NEXT_PAGE_INTERVAL_MS;}  /** Automatic request width follows CPU, heap headroom and route pressure. */
-                                                                                                static int adaptiveNetworkWorkers(int taskCount){if(taskCount<=1)return Math.max(1,taskCount);Runtime runtime=Runtime.getRuntime();int processors=Math.max(1,runtime.availableProcessors());long maxMiB=Math.max(1L,runtime.maxMemory()/(1024L*1024L)),usedMiB=Math.max(0L,(runtime.totalMemory()-runtime.freeMemory())/(1024L*1024L));long headroomMiB=Math.max(32L,maxMiB-usedMiB),usableMiB=Math.max(64L,Math.min(maxMiB,headroomMiB+maxMiB/4L));long requestsPerCore=Math.max(8L,usableMiB/8L);double pressureFactor=1d/Math.sqrt(1d+Math.max(0,ROUTE_PRESSURE.get()));long capacity=Math.max(1L,(long)(long)Math.floor(2d*processors*requestsPerCore*pressureFactor));return(int)Math.max(1L,Math.min((long)taskCount,Math.min((long)Integer.MAX_VALUE,capacity)));}
+                                                                                                static int adaptiveNetworkWorkers(int taskCount){if(taskCount<=1)return Math.max(1,taskCount);Runtime runtime=Runtime.getRuntime();int processors=Math.max(1,runtime.availableProcessors());long maxMiB=Math.max(1L,runtime.maxMemory()/(1024L*1024L)),usedMiB=Math.max(0L,(runtime.totalMemory()-runtime.freeMemory())/(1024L*1024L));long headroomMiB=Math.max(32L,maxMiB-usedMiB),usableMiB=Math.max(64L,Math.min(maxMiB,headroomMiB+maxMiB/4L));long requestsPerCore=Math.max(8L,usableMiB/8L);double pressureFactor=1d/Math.sqrt(1d+Math.max(0,ROUTE_PRESSURE.get()));long capacity=Math.max(1L,(long)(long)Math.floor(2d*processors*requestsPerCore*pressureFactor));/* More than this only multiplies WAF challenges without raising throughput. */capacity=Math.min(capacity,64L);return(int)Math.max(1L,Math.min((long)taskCount,Math.min((long)Integer.MAX_VALUE,capacity)));}
+  /** Full-source search talks to one site family; keep it well below the global transfer budget. */
+  static int adaptiveSearchHttpWorkers(int taskCount){if(taskCount<=0)return 0;Runtime runtime=Runtime.getRuntime();int processors=Math.max(1,runtime.availableProcessors());long maxMiB=Math.max(1L,runtime.maxMemory()/(1024L*1024L)),usedMiB=Math.max(0L,(runtime.totalMemory()-runtime.freeMemory())/(1024L*1024L)),availableMiB=Math.max(24L,maxMiB-usedMiB);int cpu=Math.max(4,Math.min(24,processors*3));int memory=Math.max(3,(int)(availableMiB/16L));int limit=Math.max(2,Math.min(cpu,memory));return Math.max(1,Math.min(taskCount,limit));}
   
 
       static int adaptiveRequestedWorkers(int requested,int taskCount){if(taskCount<=0)return 0;int demand=requested<=0?taskCount:Math.min(Math.max(1,requested),taskCount);return Math.max(1,Math.min(demand,adaptiveNetworkWorkers(demand)));}
@@ -1439,9 +1519,9 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static final Set<Integer> SHARED_ROUTE_HINTS_LOADED=ConcurrentHashMap.newKeySet();
     private static final long CHALLENGED_ORIGIN_TTL_MS=120*1000L;
     private static void clearPersistedSharedRoute(int scope){Context context=appContext;if(context==null)return;context.getSharedPreferences(ROUTE_HINT_PREFS,Context.MODE_PRIVATE).edit().remove("origin_"+scope).remove("ua_"+scope).remove("latency_"+scope).apply();}
-        static void markChallengedOrigin(String raw){String value=normalizedOrigin(raw);if(value.isEmpty())return;long now=System.currentTimeMillis();CHALLENGED_ORIGINS.put(value,now);String site=siteKey(value);if(!site.isEmpty())CHALLENGED_SITES.put(site,now);for(Map.Entry<Integer,SharedRouteHint> entry:SHARED_ROUTE_HINTS.entrySet()){SharedRouteHint hint=entry.getValue();if(hint!=null&&value.equals(hint.origin)&&SHARED_ROUTE_HINTS.remove(entry.getKey(),hint))clearPersistedSharedRoute(entry.getKey());}}
-        static void clearChallengedOrigin(String raw){String value=normalizedOrigin(raw);if(value.isEmpty())return;CHALLENGED_ORIGINS.remove(value);String site=siteKey(value);if(!site.isEmpty())CHALLENGED_SITES.remove(site);}
-    static boolean challengedOrigin(String origin){String value=normalizedOrigin(origin);if(value.isEmpty())return false;long now=System.currentTimeMillis();Long exact=CHALLENGED_ORIGINS.get(value);if(exact!=null&&now-exact<=CHALLENGED_ORIGIN_TTL_MS)return true;if(exact!=null)CHALLENGED_ORIGINS.remove(value,exact);String site=siteKey(value);Long siteAt=site.isEmpty()?null:CHALLENGED_SITES.get(site);if(siteAt!=null&&now-siteAt<=CHALLENGED_ORIGIN_TTL_MS)return true;if(siteAt!=null&&!site.isEmpty())CHALLENGED_SITES.remove(site,siteAt);return false;}
+        static void markChallengedOrigin(String raw){String value=normalizedOrigin(raw);if(value.isEmpty())return;ensureVerificationMemoryLoaded();long now=System.currentTimeMillis();CHALLENGED_ORIGINS.put(value,now);persistVerificationValue(CHALLENGED_PREFIX+value,String.valueOf(now));String site=siteKey(value);if(!site.isEmpty())CHALLENGED_SITES.put(site,now);for(Map.Entry<Integer,SharedRouteHint> entry:SHARED_ROUTE_HINTS.entrySet()){SharedRouteHint hint=entry.getValue();if(hint!=null&&value.equals(hint.origin)&&SHARED_ROUTE_HINTS.remove(entry.getKey(),hint))clearPersistedSharedRoute(entry.getKey());}}
+        static void clearChallengedOrigin(String raw){String value=normalizedOrigin(raw);if(value.isEmpty())return;CHALLENGED_ORIGINS.remove(value);removeVerificationValue(CHALLENGED_PREFIX+value);String site=siteKey(value);if(!site.isEmpty())CHALLENGED_SITES.remove(site);}
+    static boolean challengedOrigin(String origin){ensureVerificationMemoryLoaded();String value=normalizedOrigin(origin);if(value.isEmpty())return false;long now=System.currentTimeMillis();Long exact=CHALLENGED_ORIGINS.get(value);if(exact!=null&&now-exact<=CHALLENGED_ORIGIN_TTL_MS)return true;if(exact!=null)CHALLENGED_ORIGINS.remove(value,exact);String site=siteKey(value);Long siteAt=site.isEmpty()?null:CHALLENGED_SITES.get(site);if(siteAt!=null&&now-siteAt<=CHALLENGED_ORIGIN_TTL_MS)return true;if(siteAt!=null&&!site.isEmpty())CHALLENGED_SITES.remove(site,siteAt);return false;}
     private static String normalizedOrigin(String raw){try{URL url=new URL(raw==null?"":raw.trim());String scheme=url.getProtocol().toLowerCase(Locale.ROOT);if(!scheme.equals("http")&&!scheme.equals("https"))return"";return scheme+"://"+url.getAuthority().toLowerCase(Locale.ROOT);}catch(Exception ignored){return"";}}
     private static String siteKey(String origin){try{URL url=new URL(origin);return lanzouSiteCookieKey(url.getHost()).toLowerCase(Locale.ROOT);}catch(Exception ignored){return"";}}
         private static void rememberSharedRoute(int scope,String origin,byte ua){rememberSharedRoute(scope,origin,ua,Long.MAX_VALUE);}
@@ -1826,7 +1906,7 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   /** Reads the durable flat index first, then supplements with the already-warm directory graph if current. */
   List<Models.Item> cachedPartialIndexMatches(String query,Set<String> allowedSourceIds)throws IOException{return cachedPartialIndexMatches(query,allowedSourceIds,false);}
-    List<Models.Item> cachedPartialIndexMatches(String query,Set<String> allowedSourceIds,boolean fuzzy)throws IOException{LinkedHashMap<String,Models.Item> matches=new LinkedHashMap<>();mergeCachedIndexMatches(matches,localSourceIndexMatches(query,allowedSourceIds,fuzzy));mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,allowedSourceIds,liveSearchBackfillIndexForSearch(),fuzzy,false));DirectorySearchIndex durable=searchBackfillIndex;if(durable!=null)mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,allowedSourceIds,durable,fuzzy,true));DirectorySearchIndex warm=warmDirectorySearchIndexForSearch();if(warm!=null)mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,allowedSourceIds,warm,fuzzy,true));mergeStaticIndexMatches(matches,query,fuzzy,true,Collections.emptySet());return new ArrayList<>(matches.values());}
+    List<Models.Item> cachedPartialIndexMatches(String query,Set<String> allowedSourceIds,boolean fuzzy)throws IOException{LinkedHashMap<String,Models.Item> matches=new LinkedHashMap<>();mergeCachedIndexMatches(matches,localSourceIndexMatches(query,allowedSourceIds,fuzzy));mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,allowedSourceIds,liveSearchBackfillIndexForSearch(),fuzzy,false));DirectorySearchIndex durable=searchBackfillIndexForSearch();if(durable!=null)mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,allowedSourceIds,durable,fuzzy,true));DirectorySearchIndex warm=warmDirectorySearchIndexForSearch();if(warm!=null)mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,allowedSourceIds,warm,fuzzy,true));mergeStaticIndexMatches(matches,query,fuzzy,true,Collections.emptySet());return new ArrayList<>(matches.values());}
   List<Models.Item> cachedDurableIndexMatches(String query,Set<String> allowedSourceIds,boolean fuzzy)throws IOException{LinkedHashMap<String,Models.Item> matches=new LinkedHashMap<>();mergeCachedIndexMatches(matches,localSourceIndexMatches(query,allowedSourceIds,fuzzy));mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,allowedSourceIds,liveSearchBackfillIndexForSearch(),fuzzy,false));mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,allowedSourceIds,searchBackfillIndexForSearch(),fuzzy,true));DirectorySearchIndex warm=warmDirectorySearchIndexForSearch();if(warm!=null)mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,allowedSourceIds,warm,fuzzy,true));mergeStaticIndexMatches(matches,query,fuzzy,true,Collections.emptySet());return new ArrayList<>(matches.values());}
 
   List<Models.Item> cachedDirectoryMatches(String query,Set<String> allowedSourceIds,boolean recursiveFolders,int maxPages)throws IOException{return cachedDirectoryMatches(query,allowedSourceIds,recursiveFolders,maxPages,false);}
@@ -2099,9 +2179,37 @@ final class LanzouCore extends LanzouNetworkEngine {
     private DirectorySearchIndex searchBackfillIndexForSearch()throws IOException{File file=new File(context.getFilesDir(),SEARCH_INDEX_FILE),journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);if(discardOversizedJournal(journal))searchBackfillIndex=null;if(!file.isFile()&&!journal.isFile())return new DirectorySearchIndex(0L,Collections.emptyList());long revision=file.lastModified()+file.length()+journal.lastModified()+journal.length();DirectorySearchIndex cached=searchBackfillIndex;if(cached!=null&&cached.revision==revision)return cached;if(!searchIndexFileLock.tryLock())return cached!=null?cached:new DirectorySearchIndex(0L,Collections.emptyList());try{cached=searchBackfillIndex;if(cached!=null&&cached.revision==revision)return cached;LinkedHashMap<String,CachedDirectoryEntry> values=readDurableSearchIndexLocked(file,journal);cached=new DirectorySearchIndex(revision,Collections.unmodifiableList(new ArrayList<>(values.values())));searchBackfillIndex=cached;return cached;}finally{searchIndexFileLock.unlock();}}
     private LinkedHashMap<String,CachedDirectoryEntry> readDurableSearchIndexLocked(File file,File journal)throws IOException{
     LinkedHashMap<String,CachedDirectoryEntry> entries=new LinkedHashMap<>();long now=System.currentTimeMillis();int limit=adaptiveSearchIndexItems();
-    if(file.isFile())try{JSONObject values=new JSONObject(read(file)).optJSONObject("items");if(values!=null)for(Iterator<String> keys=values.keys();keys.hasNext();){if(entries.size()>=limit)break;JSONObject value=values.optJSONObject(keys.next());if(value==null||value.optLong("expiresAt")<now)continue;Models.Item item=indexJsonToItem(value);String sourceId=firstNonEmpty(item.sourceId,value.optString("sourceId"));entries.put(indexedMatchKey(item),new CachedDirectoryEntry(item,sourceId,0,0,value.optString("path",item.title),value.optLong("expiresAt")));}}catch(Exception ignored){}
-    if(journal.isFile())try(BufferedReader reader=new BufferedReader(new InputStreamReader(new FileInputStream(journal),StandardCharsets.UTF_8))){int scanned=0;for(String line;(line=reader.readLine())!=null;){if(line.isEmpty())continue;try{JSONObject value=new JSONObject(line);if(value.optLong("expiresAt")<now)continue;Models.Item item=indexJsonToItem(value);String sourceId=firstNonEmpty(item.sourceId,value.optString("sourceId"));entries.put(indexedMatchKey(item),new CachedDirectoryEntry(item,sourceId,0,0,value.optString("path",item.title),value.optLong("expiresAt")));if((++scanned&1023)==0)trimIndexEntries(entries,limit);}catch(JSONException ignored){}}}
+    if(file.isFile())try{Object parsed=new JSONTokener(read(file)).nextValue();collectDurableIndexEntries(parsed,now,limit,entries);}catch(Exception ignored){}
+    if(journal.isFile())try(BufferedReader reader=new BufferedReader(new InputStreamReader(new FileInputStream(journal),StandardCharsets.UTF_8))){int scanned=0;for(String line;(line=reader.readLine())!=null;){if(line.isEmpty())continue;try{Object parsed=new JSONTokener(line).nextValue();collectDurableIndexEntries(parsed,now,limit,entries);if((++scanned&1023)==0)trimIndexEntries(entries,limit);}catch(JSONException ignored){}}}
     trimIndexEntries(entries,limit);return entries;
+  }
+  /** Accepts the current object map and the array/entries shapes written by older builds. */
+  private static void collectDurableIndexEntries(Object parsed,long now,int limit,LinkedHashMap<String,CachedDirectoryEntry> entries){
+    if(parsed==null||entries.size()>=limit)return;
+    Object rows=parsed instanceof JSONObject?((JSONObject)parsed).opt("items"):parsed;
+    if(rows==null||rows==JSONObject.NULL)rows=parsed;
+    if(rows instanceof JSONObject){
+      JSONObject values=(JSONObject)rows;
+      for(Iterator<String> keys=values.keys();keys.hasNext();){
+        if(entries.size()>=limit)break;
+        addDurableIndexEntry(values.opt(keys.next()),now,entries);
+      }
+      return;
+    }
+    if(rows instanceof JSONArray){
+      JSONArray values=(JSONArray)rows;
+      for(int i=0;i<values.length()&&entries.size()<limit;i++)addDurableIndexEntry(values.opt(i),now,entries);
+    }
+  }
+  private static void addDurableIndexEntry(Object raw,long now,LinkedHashMap<String,CachedDirectoryEntry> entries){
+    if(!(raw instanceof JSONObject))return;
+    JSONObject value=(JSONObject)raw;
+    if(value.optLong("expiresAt")<now)return;
+    Models.Item item=indexJsonToItem(value);
+    String key=firstNonEmpty(item.url,item.shareUrl);
+    if(key.isEmpty())return;
+    String sourceId=firstNonEmpty(item.sourceId,value.optString("sourceId"));
+    entries.put(indexedMatchKey(item),new CachedDirectoryEntry(item,sourceId,0,0,value.optString("path",item.title),value.optLong("expiresAt")));
   }
   private void mergeJournalIntoWarmIndex(long now,long expiresAt,List<Models.Item> items){DirectorySearchIndex cached=searchBackfillIndex;if(cached==null)return;File file=new File(context.getFilesDir(),SEARCH_INDEX_FILE),journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);long revision=file.lastModified()+file.length()+journal.lastModified()+journal.length();LinkedHashMap<String,CachedDirectoryEntry> merged=new LinkedHashMap<>();for(CachedDirectoryEntry entry:cached.entries)if(entry.expiresAt>=now)merged.putIfAbsent(indexedMatchKey(entry.item),entry);for(Models.Item raw:items){if(raw==null)continue;String key=firstNonEmpty(raw.url,raw.shareUrl);if(key.isEmpty())continue;Models.Item item=copyItem(raw);merged.put(key,new CachedDirectoryEntry(item,firstNonEmpty(item.sourceId,item.source),0,0,firstNonEmpty(item.description,item.title),expiresAt));}trimIndexEntries(merged,adaptiveSearchIndexItems());searchBackfillIndex=new DirectorySearchIndex(revision,Collections.unmodifiableList(new ArrayList<>(merged.values())));}
   private void appendSearchIndexJournal(List<Models.Item> items,long retentionMillis){if(items==null||items.isEmpty())return;Runtime rt=Runtime.getRuntime();if(rt.totalMemory()-rt.freeMemory()>rt.maxMemory()*4L/5L)return;long now=System.currentTimeMillis(),ttl=retentionMillis<=0?Long.MAX_VALUE:Math.max(60000L,retentionMillis),expiresAt=ttl==Long.MAX_VALUE?Long.MAX_VALUE:now+ttl;File journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);if(journal.length()>SEARCH_INDEX_JOURNAL_MAX_BYTES)compactSearchIndexJournal();int written=0;searchIndexFileLock.lock();try(Writer writer=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(journal,true),StandardCharsets.UTF_8),16384)){for(Models.Item item:items){if(written>=SEARCH_INDEX_JOURNAL_MAX_LINES)break;String key=firstNonEmpty(item.url,item.shareUrl);if(key.isEmpty())continue;JSONObject value=itemToIndexJson(item);value.put("expiresAt",expiresAt);writer.write(value.toString());writer.write(10);written++;}}catch(Exception ignored){}finally{searchIndexFileLock.unlock();}mergeJournalIntoWarmIndex(now,expiresAt,items.size()>SEARCH_INDEX_JOURNAL_MAX_LINES?new ArrayList<>(items.subList(0,SEARCH_INDEX_JOURNAL_MAX_LINES)):items);}
@@ -2459,23 +2567,47 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static DirectLink guardedSharePage(String url,long deadline,byte ua,String cookie)throws Exception{
     String exact=PROBE_EXACT_USER_AGENT.get();
     if(exact!=null&&!exact.isEmpty()){
-      DirectLink page=getGuarded(url,deadline,exact,cookie);
-      requireLanzouPage(page.url);
-      requireActiveShare(page,url);
-      return page;
+      try{
+        DirectLink page=getGuarded(url,deadline,exact,cookie);
+        requireLanzouPage(page.url);
+        requireActiveShare(page,url);
+        return page;
+      }catch(UserVerificationRequiredException challenge){
+        DirectLink verified=autoVerifiedPage(url,ua,cookie,challenge);
+        if(verified!=null)return verified;
+        throw challenge;
+      }
     }
-    Exception verdict=null;
+    Exception verdict=null;UserVerificationRequiredException challenge=null;
     byte[] rotation=currentUaScope()==UA_SCOPE_FILE_LIST?listingUaCandidates(currentUaScope(),ua):uaRotationCandidates(ua);
     for(byte candidate:rotation){
       DirectLink page=getGuarded(url,deadline,userAgent(candidate),cookie);
       requireLanzouPage(page.url);
       try{requireActiveShare(page,url);return page;}
-      catch(UserVerificationRequiredException error){markChallengedOrigin(firstNonEmpty(error.url,page.url));throw error;}
+      catch(UserVerificationRequiredException error){challenge=error;break;}
       catch(ShareCancelledException error){if(verdict==null)verdict=error;}
       catch(PageCapabilityException error){if(verdict==null)verdict=error;}
     }
+    if(challenge!=null){
+      DirectLink verified=autoVerifiedPage(url,ua,cookie,challenge);
+      if(verified!=null)return verified;
+      markChallengedOrigin(firstNonEmpty(challenge.url,url));
+      throw challenge;
+    }
     if(verdict!=null)throw verdict;
     throw new IOException("蓝奏目录暂不可用");
+  }
+  /** One bounded automatic challenge pass per site, then a fresh short request with its cookie. */
+  private static DirectLink autoVerifiedPage(String url,byte ua,String cookie,UserVerificationRequiredException challenge)throws Exception{
+    String target=firstNonEmpty(challenge==null?"":challenge.url,url);
+    long verifyDeadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(14L);
+    if(!WafVerificationGate.ensureVerified(target,verifyDeadline))return null;
+    clearChallengedOrigin(target);
+    long retryDeadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10L);
+    DirectLink page=getGuarded(url,retryDeadline,userAgent(ua),cookie);
+    requireLanzouPage(page.url);
+    requireActiveShare(page,url);
+    return page;
   }
   private static byte[] uaRotationCandidates(byte requested){
     LinkedHashSet<Byte> values=new LinkedHashSet<>();

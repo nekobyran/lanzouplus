@@ -186,7 +186,15 @@ final class SourceCategoryPicker {
             filter();renderChips();
           });
         }catch(Exception error){owner.runOnUiThread(()->{
-          if(!owner.isFinishing()&&!owner.isDestroyed()&&dialog==shown&&shown.isShowing())loading.setText("分类读取失败，请关闭后重试："+owner.friendlyError(error));
+          if(!owner.isFinishing()&&!owner.isDestroyed()&&dialog==shown&&shown.isShowing()){
+            loading.setText("部分分类读取失败，已保留可用分类："+owner.friendlyError(error));
+            // Keep the picker usable with the categories the caller already knows.
+            List<String> fallback=new ArrayList<>(CategoryEditor.getShortcuts(owner));fallback.addAll(initial);
+            options.clear();options.addAll(SourceCategories.normalized(fallback));if(existingOnly)selected.retainAll(new HashSet<>(options));
+            pathsReady=true;add.setEnabled(true);directories.setEnabled(true);
+            shown.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(true);shown.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+            filter();renderChips();
+          }
         });}
       });
     }

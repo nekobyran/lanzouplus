@@ -20,6 +20,8 @@ final class WebNavigationPolicy {
 
   private static final String HOST_PATTERN =
       "(?i)(?:localhost|(?:[a-z0-9-]+\\.)+[a-z]{2,})(?:[:/].*)?";
+  private static final String LANZOU_HOST_PATTERN =
+      "(?i)(?:[a-z0-9-]+[.])*(?:lanzou[a-z0-9-]*|lanzov)[.]com";
 
   /** Which component owns one navigation target. */
   enum Route {
@@ -77,7 +79,7 @@ final class WebNavigationPolicy {
     }
     Uri parsed = parse(value);
     if (parsed != null && isHttpScheme(parsed.getScheme())) {
-      return value;
+      return secureWebUrl(value);
     }
     if (!value.contains(" ") && value.matches(HOST_PATTERN)) {
       return "https://" + value;
@@ -107,7 +109,29 @@ final class WebNavigationPolicy {
     }
     String value = raw.trim();
     Uri uri = parse(value);
-    return uri != null && isHttpScheme(uri.getScheme()) ? value : "";
+    return uri != null && isHttpScheme(uri.getScheme()) ? secureWebUrl(value) : "";
+  }
+
+  /**
+   * The manifest keeps cleartext traffic off, so a share link typed or linked as {@code http://}
+   * fails inside the WebView with {@code ERR_CLEARTEXT_NOT_PERMITTED}. Lanzou hosts serve the same
+   * page over HTTPS, so upgrade only those hosts and leave every other URL untouched.
+   */
+  static String secureWebUrl(String raw) {
+    String value = raw == null ? "" : raw.trim();
+    Uri uri = parse(value);
+    if (uri == null || !"http".equalsIgnoreCase(schemeOf(uri)) || !isLanzouHost(uri.getHost())) {
+      return value;
+    }
+    try {
+      return uri.buildUpon().scheme("https").build().toString();
+    } catch (Exception ignored) {
+      return value;
+    }
+  }
+
+  static boolean isLanzouHost(String host) {
+    return host != null && host.matches(LANZOU_HOST_PATTERN);
   }
 
   /**
@@ -170,8 +194,7 @@ final class WebNavigationPolicy {
       Uri uri = parse(raw == null ? "" : raw.trim());
       String scheme = schemeOf(uri);
       String host = uri == null ? null : uri.getHost();
-      return isHttpScheme(scheme) && host != null
-          && host.matches("(?i)(?:[a-z0-9-]+[.])*(?:lanzou[a-z0-9-]*|lanzov)[.]com");
+      return isHttpScheme(scheme) && isLanzouHost(host);
     } catch (Exception ignored) {
       return false;
     }

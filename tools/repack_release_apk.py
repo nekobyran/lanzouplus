@@ -70,10 +70,10 @@ def _copy_info(source: zipfile.ZipInfo) -> zipfile.ZipInfo:
     target.internal_attr = source.internal_attr
     target.flag_bits = source.flag_bits & 0x800  # Preserve only the UTF-8 name bit.
     # resources.arsc must stay uncompressed so Android can memory-map it.  Every
-    # other current entry, including compact launcher artwork, is safe to deflate.
+    # empty entry must be stored without an invalid zero-byte DEFLATE stream.
     target.compress_type = (
         zipfile.ZIP_STORED
-        if source.filename == "resources.arsc"
+        if source.file_size == 0 or source.filename == "resources.arsc"
         else zipfile.ZIP_DEFLATED
     )
     return target

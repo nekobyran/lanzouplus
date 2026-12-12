@@ -328,14 +328,14 @@ final class LanzouCore extends LanzouNetworkEngine {
         private static List<RouteCandidate> capabilityFallbackRoutesForUa(String referenceUrl,int scope,byte ua,RouteCandidate used){LinkedHashMap<String,RouteCandidate> values=new LinkedHashMap<>();for(String normalized:searchAwareRouteOrigins(referenceUrl,scope,"")){if(normalized.isEmpty())continue;try{RouteCandidate route=new RouteCandidate(routeTarget(normalized,referenceUrl),normalized,ua,scope);if(used==null||!route.key().equals(used.key()))values.putIfAbsent(route.key(),route);}catch(Exception ignored){}}return new ArrayList<>(values.values());}
     static RouteCandidate directFastRoute(List<RouteCandidate> routes,RouteCandidate learned,SourceProfile profile){if(learned==null||routes==null||routes.isEmpty())return null;List<RouteCandidate> verified=new ArrayList<>();LinkedHashMap<String,Byte> good=profile==null?new LinkedHashMap<>():profile.directRoutes();for(RouteCandidate route:routes){Byte ua=good.get(route.origin);if(ua!=null&&ua.byteValue()==route.ua)verified.add(route);}if(verified.isEmpty())for(RouteCandidate route:routes)if(route.key().equals(learned.key())){verified.add(route);break;}if(verified.isEmpty())verified.add(learned);Long order=DIRECT_ROUTE_PREFERENCE.get();if(order==null||order==0L)return verified.get(0);return verified.get((int)Math.floorMod(order,(long)verified.size()));}
 
-        private static long routeAttemptDeadline(long outerDeadline){long now=System.nanoTime(),perRoute=now+TimeUnit.MILLISECONDS.toNanos(METADATA_BROWSE_TIMEOUT_MS);if(outerDeadline==NO_DEADLINE||outerDeadline<=now)return perRoute;return Math.min(outerDeadline,perRoute);}
+        private static long routeAttemptDeadline(long outerDeadline){long now=System.nanoTime(),perRoute=now+TimeUnit.MILLISECONDS.toNanos(METADATA_BROWSE_TIMEOUT_MS);if(outerDeadline==NO_DEADLINE)return perRoute;return Math.min(outerDeadline,perRoute);}
     /** Search keeps per-source latency flat: bound the origin/UA fan-out instead of replaying the whole pool per source. */
     private static int searchRouteAttemptCap(int routeCount){if(routeCount<=1)return Math.max(1,routeCount);int processors=Math.max(1,Runtime.getRuntime().availableProcessors());int cap=Math.max(3,Math.min(processors,1+processors/2));return Math.min(routeCount,cap);}
     /** One challenged mirror says nothing about the other site families, so keep trying them. */
     private static int searchRouteChallengeLimit(){int processors=Math.max(1,Runtime.getRuntime().availableProcessors());return Math.max(2,Math.min(4,processors/2));}
     private static long searchRouteTimeoutMillis(){int workers=Math.max(1,adaptiveSearchHttpWorkers(Integer.MAX_VALUE));return Math.max(2200L,Math.min(4200L,1600L+workers*80L));}
     private static long searchRouteDeadline(long outerDeadline){long now=System.nanoTime(),perRoute=now+TimeUnit.MILLISECONDS.toNanos(searchRouteTimeoutMillis());if(outerDeadline==NO_DEADLINE||outerDeadline<=now)return perRoute;return Math.min(outerDeadline,perRoute);}
-  static long directLearnedRouteDeadline(long outerDeadline){int workers=Math.max(1,adaptiveNetworkWorkers(Integer.MAX_VALUE));long timeout=Math.max(900L,Math.min(1600L,450L+workers*10L)),now=System.nanoTime(),fast=now+TimeUnit.MILLISECONDS.toNanos(timeout);if(outerDeadline==NO_DEADLINE||outerDeadline<=now)return fast;return Math.min(outerDeadline,fast);}
+
   private static final int RULE_LIMIT=8*1024*1024;
   private static final Pattern ICON_DATE=Pattern.compile("(?:^|/)(\\d{4})/(\\d{2})/(\\d{2})(?:/|$)");
   static final Pattern INVALID_FILE_NAME=Pattern.compile("[\\\\/:*?\"<>|]");
@@ -1506,7 +1506,15 @@ final class LanzouCore extends LanzouNetworkEngine {
                             static int adaptiveSearchActiveWorkers(int requested,int taskCount){if(taskCount<=0)return 0;int demand=requested<=0?taskCount:Math.min(Math.max(1,requested),taskCount);Runtime runtime=Runtime.getRuntime();int processors=Math.max(1,runtime.availableProcessors());long maxBytes=Math.max(1L,runtime.maxMemory()),usedBytes=Math.max(0L,runtime.totalMemory()-runtime.freeMemory()),headroomBytes=Math.max(1L,maxBytes-usedBytes),maxMiB=Math.max(1L,maxBytes/(1024L*1024L));double heapRatio=Math.min(1d,(double)headroomBytes/(double)maxBytes),healthFactor=Math.sqrt(0.75d+0.25d*heapRatio);long logicalUnitBytes=Math.max(1L,NETWORK_WORKER_STACK_BYTES/4L),memoryBudget=Math.max(1L,maxBytes/logicalUnitBytes),cpuBudget=Math.max(1L,(long)Math.ceil(2d*processors*(processors+Math.sqrt((double)maxMiB))));long capacity=Math.max(1L,(long)Math.floor(Math.min(memoryBudget,cpuBudget)*healthFactor));return Math.max(1,Math.min(demand,(int)Math.min((long)Integer.MAX_VALUE,capacity)));}  static int adaptiveSourceWorkers(int requested,int taskCount){if(taskCount<=0)return 0;int demand=requested<=0?taskCount:Math.min(Math.max(1,requested),taskCount);return Math.max(1,Math.min(demand,adaptiveNetworkWorkers(demand)));}
     private static Exception preferredRouteError(List<Exception> errors){if(allShareCancelled(errors))return new ShareCancelledException();for(Exception error:errors)if(error instanceof UserVerificationRequiredException)return error;for(Exception error:errors)if(error instanceof DirectPasswordException)return error;for(int i=errors.size()-1;i>=0;i--)if(!(errors.get(i) instanceof ShareCancelledException))return errors.get(i);return new IOException("蓝奏线路暂不可用");}
 
-      private static int adaptiveRouteWorkers(List<RouteCandidate> routes){if(routes==null||routes.isEmpty())return 0;Set<String> origins=new HashSet<>();Set<Byte> uas=new HashSet<>();for(RouteCandidate route:routes){origins.add(route.origin);uas.add(route.ua);}int independent=Math.max(1,Math.min(routes.size(),Math.min(origins.size(),uas.size())));return Math.max(1,Math.min(independent,adaptiveSourceWorkers(0,independent)));}
+    private static int adaptiveRouteWorkers(List<RouteCandidate> routes){
+    Set<String> origins=new HashSet<>();
+    Set<Byte> agents=new HashSet<>();
+    for(RouteCandidate route:routes){
+      origins.add(route.origin);
+      agents.add(route.ua);
+    }
+    return adaptiveSourceWorkers(0,Math.min(origins.size(),Math.max(2,agents.size())));
+  }
   private static boolean allShareCancelled(Collection<? extends Throwable> errors){boolean any=false;for(Throwable error:errors){if(error==null)continue;any=true;boolean found=false;for(Throwable value=error;value!=null;value=value.getCause())if(value instanceof ShareCancelledException){found=true;break;}if(!found)return false;}return any;}  static boolean routePressureError(Exception error){if(error==null)return false;DirectRetryException direct=directRetry(error);if(direct!=null&&direct.rateLimited)return true;if(error instanceof PageRateLimitedException)return true;if(userVerificationRequired(error)!=null)return false;String message=sourceTestError(error).toLowerCase(Locale.ROOT);return message.contains("频率")||message.contains("429")||message.contains("503")||message.contains("too many requests")||message.contains("rate limit");}
   private static final java.util.concurrent.atomic.AtomicLong ROUTE_PRESSURE_AT=new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
   /** Verification pages are per-source blocks, not upstream throttling; letting them inflate pressure collapsed search concurrency. */
@@ -1537,19 +1545,66 @@ final class LanzouCore extends LanzouNetworkEngine {
   }
   <T> RouteOutcome<T> raceRoutes(List<RouteCandidate> routes,RouteAttempt<T> attempt,RouteAcceptance<T> acceptance,RouteTerminal terminal)throws Exception{
     if(routes==null||routes.isEmpty())throw new IOException("没有可用的蓝奏线路");
-    int limit=adaptiveRouteWorkers(routes);ConnectionTracker tracker=SEARCH_CONNECTIONS.get();
-    ExecutorCompletionService<RouteOutcome<T>> completed=new ExecutorCompletionService<>(SOURCE_UA_POOL);
-    List<Future<RouteOutcome<T>>> futures=new ArrayList<>(routes.size());List<Exception> errors=new ArrayList<>();
-    RouteOutcome<T> fallback=null;int next=0,running=0;
-    try{
-      while(next<routes.size()&&running<limit){RouteCandidate route=routes.get(next++);futures.add(completed.submit(()->attemptRoute(route,attempt,tracker)));running++;}
-      while(running>0){
-        RouteOutcome<T> outcome=completed.take().get();running--;
-        if(outcome.error!=null){errors.add(outcome.error);if(routePressureError(outcome.error))observeRouteFailure(outcome.error);if(terminal!=null&&terminal.terminal(outcome.error))throw outcome.error;}
-        else if(outcome.value!=null){if(acceptance==null||acceptance.accept(outcome.value)){observeRouteSuccess();return outcome;}if(fallback==null)fallback=outcome;}
-        if(next<routes.size()){RouteCandidate route=routes.get(next++);futures.add(completed.submit(()->attemptRoute(route,attempt,tracker)));running++;}
+    return racePreferred(routes,null,0,NO_DEADLINE,attempt,acceptance,terminal);
+  }
+
+  @Override <T> RouteOutcome<T> racePreferred(List<RouteCandidate> candidates,RouteCandidate preferred,
+      long graceMs,long deadline,RouteAttempt<T> attempt,RouteAcceptance<T> acceptance,
+      RouteTerminal terminal)throws Exception{
+    List<RouteCandidate> routes=routesAfter(candidates,preferred);
+    if(preferred!=null)routes.add(0,preferred);
+    if(routes.isEmpty())throw new IOException("没有可用的蓝奏线路");
+    if(graceMs>0){
+      Set<String> seen=new HashSet<>();
+      List<RouteCandidate> distinct=new ArrayList<>(),alternates=new ArrayList<>();
+      for(RouteCandidate route:routes){
+        if(seen.add(route.origin))distinct.add(route);
+        else alternates.add(route);
       }
-    }finally{for(Future<?> future:futures)if(!future.isDone())future.cancel(true);}
+      distinct.addAll(alternates);
+      routes=distinct;
+    }
+    int limit=adaptiveRouteWorkers(routes);
+    ConnectionTracker tracker=SEARCH_CONNECTIONS.get();
+    ExecutorCompletionService<RouteOutcome<T>> completed=new ExecutorCompletionService<>(SOURCE_UA_POOL);
+    List<Future<RouteOutcome<T>>> futures=new ArrayList<>();
+    List<Exception> errors=new ArrayList<>();
+    RouteOutcome<T> fallback=null;
+    int running=0;
+    try{
+      while(running>0||futures.size()<routes.size()){
+        if(deadline!=NO_DEADLINE&&System.nanoTime()>=deadline){
+          errors.add(new SocketTimeoutException("线路解析超时"));
+          break;
+        }
+        if(running<limit&&futures.size()<routes.size()){
+          RouteCandidate route=routes.get(futures.size());
+          futures.add(completed.submit(()->attemptRoute(route,attempt,tracker)));
+          running++;
+          if(graceMs==0)continue;
+        }
+        boolean canStart=running<limit&&futures.size()<routes.size();
+        long wait=deadline==NO_DEADLINE?Long.MAX_VALUE:deadline-System.nanoTime();
+        if(canStart)wait=Math.min(wait,TimeUnit.MILLISECONDS.toNanos(graceMs));
+        Future<RouteOutcome<T>> ready=completed.poll(wait,TimeUnit.NANOSECONDS);
+        if(ready==null)continue;
+        running--;
+        RouteOutcome<T> outcome=ready.get();
+        if(outcome.error!=null){
+          errors.add(outcome.error);
+          observeRouteFailure(outcome.error);
+          if(terminal!=null&&terminal.terminal(outcome.error))throw outcome.error;
+        }else if(outcome.value!=null){
+          if(acceptance==null||acceptance.accept(outcome.value)){
+            observeRouteSuccess();
+            return outcome;
+          }
+          if(fallback==null)fallback=outcome;
+        }
+      }
+    }finally{
+      for(Future<?> future:futures)if(!future.isDone())future.cancel(true);
+    }
     if(fallback!=null)return fallback;throw preferredRouteError(errors);
   }
   private static final NetworkGovernor NETWORK_GOVERNOR=new NetworkGovernor();
@@ -1653,9 +1708,13 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   Models.Folder browseSourceMetadata(Models.Source source)throws Exception{
     if(PremiumPublicShare.matches(source.url)){Models.Folder folder=PremiumPublicShare.browse(source.url,source.password,1);folder.items.clear();return metadataFallback(folder,source);}
-    if(source.kind==Models.SOURCE_COMPOSITE)return compositeSnapshot(source);if(source.kind==Models.SOURCE_SINGLE)return singleSnapshot(source);String pwd=source.password==null?"":source.password;SourceProfile profile=sourceProfile(source.url);long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(METADATA_BROWSE_TIMEOUT_MS);List<RouteCandidate> routes=routeCandidates(source.url,UA_SCOPE_FILE_LIST,profile);RouteCandidate learned=learnedRoute(source.url,UA_SCOPE_FILE_LIST,profile);Exception last=null;
-        if(learned!=null)try{Models.Folder out=metadataFallback(browseMetadataRoute(source.url,pwd,routeAttemptDeadline(deadline),learned),source);writeFolderMetadataCache(source.url,pwd,out);profile.observeRoute(UA_SCOPE_FILE_LIST,learned.origin,learned.ua);return out;}catch(Exception error){last=error;observeRouteFailure(error);}
-        List<RouteCandidate> fallback=routesAfter(routes,learned);if(!fallback.isEmpty())try{RouteOutcome<Models.Folder> outcome=raceRoutes(fallback,route->browseMetadataRoute(source.url,pwd,routeAttemptDeadline(deadline),route),value->true,error->false);profile.observeRoute(UA_SCOPE_FILE_LIST,outcome.route.origin,outcome.route.ua);Models.Folder out=metadataFallback(outcome.value,source);writeFolderMetadataCache(source.url,pwd,out);return out;}catch(Exception error){last=retainRouteChallenge(error,last);}throw last==null?new IOException("蓝奏目录暂不可用"):last;
+    if(source.kind==Models.SOURCE_COMPOSITE)return compositeSnapshot(source);if(source.kind==Models.SOURCE_SINGLE)return singleSnapshot(source);String pwd=source.password==null?"":source.password;SourceProfile profile=sourceProfile(source.url);long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(METADATA_BROWSE_TIMEOUT_MS);List<RouteCandidate> routes=routeCandidates(source.url,UA_SCOPE_FILE_LIST,profile);RouteCandidate learned=learnedRoute(source.url,UA_SCOPE_FILE_LIST,profile);
+    RouteOutcome<Models.Folder> outcome=racePreferred(routes,learned,320,deadline,
+        route->browseMetadataRoute(source.url,pwd,deadline,route),value->true,error->false);
+    profile.observeRoute(UA_SCOPE_FILE_LIST,outcome.route.origin,outcome.route.ua);
+    Models.Folder out=metadataFallback(outcome.value,source);
+    writeFolderMetadataCache(source.url,pwd,out);
+    return out;
   }
 
     private static Models.Folder metadataFallback(Models.Folder out,Models.Source source){if(out==null||source==null)return out;if(out.title.isEmpty())out.title=source.title;if(out.publisher.isEmpty())out.publisher=source.publisher;if(out.avatarUrl.isEmpty()&&source.metadataOverride)out.avatarUrl=source.avatarUrl;if(out.avatarUrl.isEmpty())out.avatarUrl=cachedPublisherAvatar(source.url,firstNonEmpty(out.publisher,source.publisher));if(out.description.isEmpty())out.description=source.description;return out;}
@@ -2430,26 +2489,32 @@ final class LanzouCore extends LanzouNetworkEngine {
   }
 
   private Models.Folder browsePageSingleOrigin(String url,String password,boolean refresh,int page,long deadline,boolean strictFolders) throws Exception {
-    String pwd=password==null?"":password;File cache=folderCache(url,pwd,page);Models.Folder cached=null;if(cache.isFile())try{cached=fromJson(read(cache));}catch(Exception ignored){cached=null;}if(cached!=null&&!refresh)return cached;
-    int scope=currentUaScope();SourceProfile profile=sourceProfile(url);List<RouteCandidate> routes=scope==UA_SCOPE_FILE_LIST?listingAttemptRoutes(url,scope,profile,UA_UNKNOWN,4):routeCandidates(url,scope,profile);if(routes.isEmpty()){if(cached!=null&&!strictFolders)return cached;throw new IOException("解析目录暂不可用");}
-    RouteCandidate learned=learnedRoute(url,scope,profile);Exception learnedError=null;
-    if(learned!=null)try{
-      PageResult result=browsePageRouteWithRecovery(url,pwd,refresh,page,routeAttemptDeadline(deadline),strictFolders,profile,learned);
-      if(result!=null){if(result.usable||result.definitiveEmpty){profile.observeRoute(scope,result.routeOrigin,result.ua);return result.folder;}if(result.unauthorized)throw new DirectPasswordException("分享密码授权失效");}
-    }catch(DirectPasswordException error){throw error;}catch(Exception error){learnedError=error;if(routePressureError(error))observeRouteFailure(error);}
-    List<RouteCandidate> fallbackRoutes=routesAfter(routes,learned);
-    if(fallbackRoutes.isEmpty()){Models.Folder fallback=!strictFolders?readFolderCache(url,pwd,page):null;if(fallback!=null)return fallback;if(cached!=null&&!strictFolders)return cached;if(learnedError!=null)throw learnedError;throw new IOException("解析目录暂不可用");}
-    try{
-      RouteOutcome<PageResult> outcome=raceRoutes(fallbackRoutes,route->browsePageRouteWithRecovery(url,pwd,refresh,page,deadline,strictFolders,profile,route),result->result!=null&&(result.usable||result.definitiveEmpty),error->false);
-      PageResult result=outcome.value;if(result!=null){if(result.usable||result.definitiveEmpty){profile.observeRoute(scope,result.routeOrigin,result.ua);return result.folder;}if(result.unauthorized)throw new DirectPasswordException("分享密码授权失效");return result.folder;}
-    }catch(Exception error){Models.Folder fallback=!strictFolders?readFolderCache(url,pwd,page):null;if(fallback!=null)return fallback;if(cached!=null&&!strictFolders)return cached;throw retainRouteChallenge(error,learnedError);}
-    if(cached!=null&&!strictFolders)return cached;throw new IOException("解析目录暂不可用");
+    int scope=currentUaScope();
+    SourceProfile profile=sourceProfile(url);
+    List<RouteCandidate> routes=scope==UA_SCOPE_FILE_LIST
+        ?listingAttemptRoutes(url,scope,profile,UA_UNKNOWN,4):routeCandidates(url,scope,profile);
+    return selectPage(url,password,refresh,page,deadline,strictFolders,profile,routes,
+        learnedRoute(url,scope,profile)).folder;
   }
 
   private PageResult browsePageUa(String url,String pwd,boolean refresh,int page,long deadline,boolean strictFolders,SourceProfile profile,byte ua)throws Exception{
-    List<RouteCandidate> routes=routeCandidatesForUa(url,currentUaScope(),profile,ua);if(routes.isEmpty())throw new IOException("没有可用的蓝奏线路");
-    RouteOutcome<PageResult> outcome=raceRoutes(routes,route->browsePageRouteWithRecovery(url,pwd,refresh,page,deadline,strictFolders,profile,route),result->result!=null&&(result.usable||result.definitiveEmpty),error->false);
-    if(outcome.value!=null){PageResult result=outcome.value;if(result.usable||result.definitiveEmpty)profile.observeRoute(currentUaScope(),result.routeOrigin,result.ua);return result;}throw new IOException("解析目录暂不可用");
+    return selectPage(url,pwd,refresh,page,deadline,strictFolders,profile,
+        routeCandidatesForUa(url,currentUaScope(),profile,ua),null);
+  }
+
+  private PageResult selectPage(String url,String pwd,boolean refresh,int page,long deadline,
+      boolean strictFolders,SourceProfile profile,List<RouteCandidate> routes,RouteCandidate learned)throws Exception{
+    int scope=currentUaScope();
+    long grace=learned==null?180:profile.interval(learned.ua,page);
+    RouteOutcome<PageResult> outcome=racePreferred(routes,learned,Math.min(750,grace),deadline,
+        route->browsePageRouteWithRecovery(url,pwd,refresh,page,deadline,strictFolders,profile,route),
+        result->result.usable||result.definitiveEmpty,error->false);
+    PageResult result=outcome.value;
+    if(result.unauthorized)throw new DirectPasswordException("分享密码授权失效");
+    if(!result.usable&&!result.definitiveEmpty)throw new IOException("未收到有效的目录列表");
+    profile.observeRoute(scope,result.routeOrigin,result.ua);
+    if(directoryCachingEnabled)writeDirectoryCache(folderCache(url,pwd,page),toJson(result.folder).toString());
+    return result;
   }
 
   private PageResult browsePageRouteWithRecovery(String url,String pwd,boolean refresh,int page,long deadline,boolean strictFolders,SourceProfile profile,RouteCandidate route)throws Exception{
@@ -2460,7 +2525,7 @@ final class LanzouCore extends LanzouNetworkEngine {
     private static boolean directoryEmptyResponse(JSONObject data,String info){if(data==null)return false;String message=info==null?"":info.trim();if(DIRECT_PASSWORD_INFO.matcher(message).find())return false;String text=strip(data.optString("text","")).trim();return DIRECTORY_EMPTY_INFO.matcher(message).find()||DIRECTORY_EMPTY_INFO.matcher(text).find();}
 
   private PageResult browsePageRoute(String url,String pwd,boolean refresh,int page,long deadline,boolean strictFolders,SourceProfile profile,RouteCandidate route)throws Exception{
-    File cache=folderCache(url,pwd,page);byte ua=route.ua;
+    byte ua=route.ua;
     DirectLink session=browseSession(url,pwd,deadline,refresh&&page==1,route);if(page>1&&!session.authorized)primeListingSession(session,deadline,profile);Models.Folder out=copyFolder(session.metadata);out.page=page;out.url=url;out.password=pwd;out.folderId=session.target.folderId;
     if(page==1&&!pwd.isEmpty()&&!session.passwordUnlocked&&requiresSharePassword(session.page.html)){
       session=unlockPasswordSession(session,pwd,deadline,profile,ua);
@@ -2474,13 +2539,13 @@ final class LanzouCore extends LanzouNetworkEngine {
     Map<String,String> form=new LinkedHashMap<>(session.form);form.put("pg",String.valueOf(page));
     JSONObject data=page==1&&session.pendingListing!=null?session.pendingListing:postListing(session,form,deadline,page,profile);
     if(page==1&&session.pendingListing!=null){session.pendingListing=null;session.authorized=true;}
-    JSONArray array=data.optJSONArray("text");int valid=0,state=data.optInt("zt",-1);String stateInfo=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));if(state==2&&!pwd.isEmpty()&&!session.passwordUnlocked&&DIRECT_PASSWORD_INFO.matcher(stateInfo).find()){session=unlockPasswordSession(session,pwd,deadline,profile,ua);out=copyFolder(session.metadata);out.page=page;out.url=url;out.password=pwd;out.folderId=session.target.folderId;form=new LinkedHashMap<>(session.form);form.put("pg",String.valueOf(page));data=session.pendingListing!=null?session.pendingListing:postListing(session,form,deadline,page,profile);if(session.pendingListing!=null){session.pendingListing=null;session.authorized=true;}array=data.optJSONArray("text");state=data.optInt("zt",-1);stateInfo=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));}if(state==1&&array==null)array=new JSONArray();
-        if(state==2){if(!items.isEmpty()){out.items.addAll(items.values());out.hasMore=false;if(directoryCachingEnabled)writeDirectoryCache(cache,toJson(out).toString());return new PageResult(out,true,false,false,session);}boolean definitiveEmpty=directoryEmptyResponse(data,stateInfo);if(definitiveEmpty){out.hasMore=false;if(directoryCachingEnabled)writeDirectoryCache(cache,toJson(out).toString());return new PageResult(out,false,false,true,session);}return new PageResult(out,false,DIRECT_PASSWORD_INFO.matcher(stateInfo).find(),false,session);}if(state==1){session.authorized=true;}if(state==1&&array!=null)for(int i=0;i<array.length();i++){
+    JSONArray array=data.optJSONArray("text");int valid=0,state=data.optInt("zt",-1);String stateInfo=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));if(state==2&&!pwd.isEmpty()&&!session.passwordUnlocked&&DIRECT_PASSWORD_INFO.matcher(stateInfo).find()){session=unlockPasswordSession(session,pwd,deadline,profile,ua);out=copyFolder(session.metadata);out.page=page;out.url=url;out.password=pwd;out.folderId=session.target.folderId;form=new LinkedHashMap<>(session.form);form.put("pg",String.valueOf(page));data=session.pendingListing!=null?session.pendingListing:postListing(session,form,deadline,page,profile);if(session.pendingListing!=null){session.pendingListing=null;session.authorized=true;}array=data.optJSONArray("text");state=data.optInt("zt",-1);stateInfo=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));}if(state==1&&array==null&&items.isEmpty())throw new RecoverableBrowseException("列表缺少文件数组");
+        if(state==2){if(!items.isEmpty()){out.items.addAll(items.values());out.hasMore=false;return new PageResult(out,true,false,false,session);}boolean definitiveEmpty=directoryEmptyResponse(data,stateInfo);if(definitiveEmpty){out.hasMore=false;return new PageResult(out,false,false,true,session);}return new PageResult(out,false,DIRECT_PASSWORD_INFO.matcher(stateInfo).find(),false,session);}if(state==1){session.authorized=true;}if(state==1&&array!=null)for(int i=0;i<array.length();i++){
       JSONObject value=array.optJSONObject(i);if(value==null)continue;Models.Item item=item(value,origin(session.target.rootUrl),out.title,pwd);if(item.url.isEmpty()||item.url.endsWith("/-1"))continue;valid++;items.put(item.url,item);
     }
     out.items.addAll(items.values());out.hasMore=state==1&&array!=null&&array.length()>=PAGE_SIZE&&valid>0;
     out.nextPageReadyAt=out.hasMore?pageReadyAt(pageRateKey(session,session.endpoint)):0L;
-    boolean usable=state==1&&valid>0||!out.items.isEmpty(),definitiveEmpty=state==1&&valid==0&&out.items.isEmpty()&&array!=null;if((usable||definitiveEmpty)&&directoryCachingEnabled)writeDirectoryCache(cache,toJson(out).toString());return new PageResult(out,usable,false,definitiveEmpty,session);
+    boolean usable=state==1&&valid>0||!out.items.isEmpty(),definitiveEmpty=state==1&&out.items.isEmpty()&&array!=null&&array.length()==0;return new PageResult(out,usable,false,definitiveEmpty,session);
   }
   private DirectLink browseSession(String url,String password,long deadline,boolean force)throws Exception{
     int scope=currentUaScope();SourceProfile profile=sourceProfile(url);

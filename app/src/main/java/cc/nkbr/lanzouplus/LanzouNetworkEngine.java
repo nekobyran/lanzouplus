@@ -27,11 +27,18 @@ abstract class LanzouNetworkEngine {
                         String pwd=password==null?"":password.trim();if(pwd.length()>64||containsControl(pwd))throw new DirectPasswordException("密码格式无效");long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(DIRECT_RESOLVE_TIMEOUT_MS);SourceProfile profile=directRouteProfile(shareUrl);List<RouteCandidate> routes=routeCandidates(shareUrl,UA_SCOPE_DIRECT,profile);if(routes.isEmpty())throw new IOException("没有可用的蓝奏线路");Set<String> attempted=ConcurrentHashMap.newKeySet();RouteCandidate learned=learnedRoute(shareUrl,UA_SCOPE_DIRECT,profile),fast=directFastRoute(routes,learned,profile);
 
 
-        Exception retainedVerification=null;boolean passwordTerminal=pwd.isEmpty();if(fast!=null)try{DirectLink value=resolveDirectRoute(shareUrl,pwd,fast,directLearnedRouteDeadline(deadline),attempted);profile.observeRoute(UA_SCOPE_DIRECT,fast.origin,fast.ua);observeRouteSuccess();return value;}catch(Exception error){if(passwordTerminal&&error instanceof DirectPasswordException||directRetry(error)==null&&terminalDirectFailure(error))throw error;if(routePressureError(error))observeRouteFailure(error);routes=routesAfter(routes,fast);if(userVerificationRequired(error)!=null)retainedVerification=error;if(routes.isEmpty())throw error;}
-                RouteOutcome<DirectLink> outcome;try{outcome=raceRoutes(routes,route->resolveDirectRoute(shareUrl,pwd,route,deadline,attempted),value->true,error->passwordTerminal&&error instanceof DirectPasswordException||directRetry(error)==null&&terminalDirectFailure(error));}catch(Exception error){throw retainRouteChallenge(error,retainedVerification);}profile.observeRoute(UA_SCOPE_DIRECT,outcome.route.origin,outcome.route.ua);return outcome.value;
-    
-    
+    boolean passwordTerminal=pwd.isEmpty();
+    RouteOutcome<DirectLink> outcome=racePreferred(routes,fast,fast==null?180:420,deadline,
+        route->resolveDirectRoute(shareUrl,pwd,route,deadline,attempted),value->true,
+        error->passwordTerminal&&error instanceof DirectPasswordException
+            ||directRetry(error)==null&&terminalDirectFailure(error));
+    profile.observeRoute(UA_SCOPE_DIRECT,outcome.route.origin,outcome.route.ua);
+    return outcome.value;
   }
+
+  abstract <T> RouteOutcome<T> racePreferred(List<RouteCandidate> routes,RouteCandidate preferred,
+      long graceMs,long deadline,RouteAttempt<T> attempt,RouteAcceptance<T> acceptance,
+      RouteTerminal terminal)throws Exception;
 
   private DirectLink resolveDirectRoute(String logicalShareUrl,String password,RouteCandidate route,long deadline,Set<String> attempted)throws Exception{
     DirectCookiePool pool=directCookiePool();int quotaRenewals=0;

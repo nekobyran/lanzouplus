@@ -16,14 +16,14 @@ import java.util.zip.InflaterInputStream;
 final class LanzouCore extends LanzouNetworkEngine {
   static final int UA_PRESET_MOBILE_CHROME=0,UA_PRESET_DESKTOP_CHROME=1,UA_PRESET_DESKTOP_EDGE=2,UA_PRESET_MOBILE_HUAWEI=3,UA_PRESET_MOBILE_FIREFOX=4;
   static final int UA_SCOPE_FILE_LIST=1,UA_SCOPE_DIRECTORY_SEARCH=2,UA_SCOPE_API_SEARCH=4,UA_SCOPE_DIRECT=8,UA_SCOPE_ALL=UA_SCOPE_FILE_LIST|UA_SCOPE_DIRECTORY_SEARCH|UA_SCOPE_API_SEARCH|UA_SCOPE_DIRECT;
-  // 2026-11-19: Lanzou cloaks the share page by UA. Chrome/126 mobile and Firefox/126 are served a fake
-  // "来晚啦…文件取消分享" shell; Chrome/138 mobile returns the real folder page, so 138 is the default everywhere.
-  static final String ANDROID_UA="Mozilla/5.0 (Linux; Android 14; 23127PN0CC) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36";
+  // 2026-12-14: Lanzou now challenges old Android 14 and desktop UAs. Modern Android 16 / Chrome
+  // 140-141 mobile UAs return the real folder page, so those are the default and fallback slots.
+  static final String ANDROID_UA="Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36";
   private static final String DESKTOP_SEARCH_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
   private static final String DESKTOP_RENDER_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
   private static final String DESKTOP_EDGE_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36 Edg/138.0.0.0";
-  private static final String MOBILE_HUAWEI_UA="Mozilla/5.0 (Linux; Android 14; BRQ-AN00) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36";
-  private static final String MOBILE_COMPAT_UA="Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36";
+  private static final String MOBILE_HUAWEI_UA="Mozilla/5.0 (Linux; Android 16; BRQ-AN00) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36";
+  private static final String MOBILE_COMPAT_UA="Mozilla/5.0 (Linux; Android 16; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
   private static final String MOBILE_FIREFOX_UA="Mozilla/5.0 (Android 12; Mobile; rv:126.0) Gecko/126.0 Firefox/126.0";
     private static volatile int configuredUaPreset=UA_PRESET_MOBILE_CHROME,configuredUaScopeMask=UA_SCOPE_ALL,configuredFileListUaPreset=UA_PRESET_MOBILE_CHROME,configuredDirectorySearchUaPreset=UA_PRESET_MOBILE_CHROME,configuredApiSearchUaPreset=UA_PRESET_MOBILE_CHROME,configuredDirectUaPreset=UA_PRESET_MOBILE_CHROME; private static volatile String configuredCustomUserAgent="";
   static final int[] POS={15,35,29,24,33,16,1,38,10,9,19,31,40,27,22,23,25,13,6,11,39,18,20,8,14,21,32,26,2,30,7,4,17,5,3,28,34,37,12,36};
@@ -52,6 +52,11 @@ final class LanzouCore extends LanzouNetworkEngine {
         static final long FOREGROUND_BROWSE_TIMEOUT_MS=18*1000L,METADATA_BROWSE_TIMEOUT_MS=8*1000L,STARTUP_BASE_ORIGIN_TIMEOUT_MS=12*1000L,DIRECT_RESOLVE_TIMEOUT_MS=18*1000L;
   private static final int PAGE_SIZE=50;
     static final int DIRECT_RETRY_WAIT_MS=180;
+  private static final int FOLDER_RETRY_WAIT_MIN_MS=600,FOLDER_RETRY_WAIT_MAX_MS=900;
+  private static final int FOLDER_BATCH_READ_ATTEMPTS=3,FOLDER_BATCH_WORKER_CAP=8;
+  private static final java.util.concurrent.atomic.AtomicLong FOLDER_BATCH_COOLDOWN_UNTIL=new java.util.concurrent.atomic.AtomicLong();
+  private static final java.util.concurrent.atomic.AtomicInteger FOLDER_BATCH_PRESSURE_STREAK=new java.util.concurrent.atomic.AtomicInteger();
+  private static final java.util.concurrent.atomic.AtomicInteger FOLDER_BATCH_SUCCESS_STREAK=new java.util.concurrent.atomic.AtomicInteger();
 
   private static final String FOLDER_MARKER="#lanzou-folder=",ORIGIN_PATH_SEPARATOR=" / ";
   private static final String LOCAL_NODE_MARKER="#local-node=";
@@ -322,7 +327,13 @@ final class LanzouCore extends LanzouNetworkEngine {
                         private static List<String> searchAwareRouteOrigins(String referenceUrl,int scope,String learnedOrigin){List<String> origins=randomizedRouteOrigins(referenceUrl,learnedOrigin);SharedRouteHint shared=sharedRouteHint(scope,referenceUrl);if(shared!=null){origins.remove(shared.origin);origins.add(0,shared.origin);return origins;}if(SEARCH_CONNECTIONS.get()!=null&&scope!=UA_SCOPE_DIRECT&&validatedRouteOrigin(configuredPreferredBaseOrigin).isEmpty()&&(learnedOrigin==null||learnedOrigin.isEmpty())&&!originalLanzouwReference(referenceUrl)&&origins.size()>1){List<String> healthy=new ArrayList<>(),challenged=new ArrayList<>();for(String origin:origins){if(challengedOrigin(origin))challenged.add(origin);else healthy.add(origin);}if(healthy.size()>1){int shift=Math.floorMod(referenceUrl==null?0:referenceUrl.hashCode(),healthy.size());if(shift!=0)Collections.rotate(healthy,-shift);}healthy.addAll(challenged);origins=healthy;}return origins;}
         static List<RouteCandidate> routeCandidates(String referenceUrl,int scope,SourceProfile profile){LinkedHashMap<String,RouteCandidate> values=new LinkedHashMap<>();String learnedOrigin=profile==null?"":profile.learnedOrigin(scope);byte learnedUa=profile==null?UA_UNKNOWN:profile.learnedUa(scope);SharedRouteHint shared=sharedRouteHint(scope,referenceUrl);if(shared!=null)try{RouteCandidate route=new RouteCandidate(routeTarget(shared.origin,referenceUrl),shared.origin,shared.ua,scope);values.putIfAbsent(route.key(),route);}catch(Exception ignored){}List<String> origins=searchAwareRouteOrigins(referenceUrl,scope,learnedOrigin);if(scope==UA_SCOPE_DIRECT)for(RouteCandidate route:learnedDirectRoutes(referenceUrl,profile))values.putIfAbsent(route.key(),route);else if(!learnedOrigin.isEmpty()&&learnedUa!=UA_UNKNOWN)try{RouteCandidate route=new RouteCandidate(routeTarget(learnedOrigin,referenceUrl),learnedOrigin,learnedUa,scope);values.put(route.key(),route);}catch(Exception ignored){}byte[] uas=learnedFirstUaCandidates(scope,learnedUa);if(uas.length>0){byte primary=uas[0];origins.sort(java.util.Comparator.comparingInt(origin->LanzouRouteCatalog.presetRank(origin,primary)));}if(scope==UA_SCOPE_DIRECT&&uas.length>2){int desktop=-1;for(int i=1;i<uas.length;i++)if(uaIsDesktop(uas[i])){desktop=i;break;}if(desktop>1){byte value=uas[desktop];System.arraycopy(uas,1,uas,2,desktop-1);uas[1]=value;}}if(uas.length>0&&!origins.isEmpty()){int primaryUaCount=Math.max(1,Math.min(uas.length,(int)Math.ceil(Math.sqrt((double)uas.length))));for(String origin:origins)for(int slot=0;slot<primaryUaCount;slot++){byte ua=uas[slot];try{RouteCandidate route=new RouteCandidate(routeTarget(origin,referenceUrl),origin,ua,scope);values.putIfAbsent(route.key(),route);}catch(Exception ignored){}}for(String origin:origins)for(int slot=primaryUaCount;slot<uas.length;slot++){byte ua=uas[slot];try{RouteCandidate route=new RouteCandidate(routeTarget(origin,referenceUrl),origin,ua,scope);values.putIfAbsent(route.key(),route);}catch(Exception ignored){}}}return new ArrayList<>(values.values());}
 
-    private static List<RouteCandidate> routeCandidatesForUa(String referenceUrl,int scope,SourceProfile profile,byte ua){LinkedHashMap<String,RouteCandidate> values=new LinkedHashMap<>();String learnedOrigin=profile==null?"":profile.learnedOrigin(scope);List<String> origins=new ArrayList<>(searchAwareRouteOrigins(referenceUrl,scope,learnedOrigin));origins.sort(java.util.Comparator.comparingInt((String origin)->LanzouRouteCatalog.presetRank(origin,ua)).thenComparingInt(origin->verifiedUserAgent(origin,null)==null?1:0));for(String origin:origins)try{RouteCandidate route=new RouteCandidate(routeTarget(origin,referenceUrl),origin,ua,scope);values.putIfAbsent(route.key(),route);}catch(Exception ignored){}return new ArrayList<>(values.values());}
+    private static List<RouteCandidate> routeCandidatesForUa(String referenceUrl,int scope,SourceProfile profile,byte ua){LinkedHashMap<String,RouteCandidate> values=new LinkedHashMap<>();String learnedOrigin=profile==null?"":profile.learnedOrigin(scope);List<String> origins=new ArrayList<>(searchAwareRouteOrigins(referenceUrl,scope,learnedOrigin));String referenceSite="";try{DirectLink target=parseFolderTarget(referenceUrl);referenceSite=lanzouSiteCookieKey(new URL(target.rootUrl).getHost());}catch(Exception ignored){}final String site=referenceSite;origins.sort(java.util.Comparator.comparingInt((String origin)->routeSitePriority(origin,site)).thenComparingInt(origin->LanzouRouteCatalog.presetRank(origin,ua)).thenComparingInt(origin->verifiedUserAgent(origin,null)==null?1:0));for(String origin:origins)try{RouteCandidate route=new RouteCandidate(routeTarget(origin,referenceUrl),origin,ua,scope);values.putIfAbsent(route.key(),route);}catch(Exception ignored){}return new ArrayList<>(values.values());}
+
+  private static int routeSitePriority(String origin,String referenceSite){
+    if(challengedOrigin(origin))return 2;
+    if(referenceSite==null||referenceSite.isEmpty())return 1;
+    try{return referenceSite.equals(lanzouSiteCookieKey(new URL(origin).getHost()))?0:1;}catch(Exception ignored){return 1;}
+  }
         static RouteCandidate learnedRoute(String referenceUrl,int scope,SourceProfile profile){if(profile!=null){String origin=profile.learnedOrigin(scope);byte ua=profile.learnedUa(scope);if(!origin.isEmpty()&&ua!=UA_UNKNOWN)try{return new RouteCandidate(routeTarget(origin,referenceUrl),origin,ua,scope);}catch(Exception ignored){}}SharedRouteHint shared=sharedRouteHint(scope,referenceUrl);if(shared==null)return null;try{return new RouteCandidate(routeTarget(shared.origin,referenceUrl),shared.origin,shared.ua,scope);}catch(Exception ignored){return null;}}
     static List<RouteCandidate> routesAfter(List<RouteCandidate> routes,RouteCandidate used){if(used==null)return routes;List<RouteCandidate> out=new ArrayList<>(routes.size());for(RouteCandidate route:routes)if(!route.key().equals(used.key()))out.add(route);return out;}
         private static List<RouteCandidate> capabilityFallbackRoutesForUa(String referenceUrl,int scope,byte ua,RouteCandidate used){LinkedHashMap<String,RouteCandidate> values=new LinkedHashMap<>();for(String normalized:searchAwareRouteOrigins(referenceUrl,scope,"")){if(normalized.isEmpty())continue;try{RouteCandidate route=new RouteCandidate(routeTarget(normalized,referenceUrl),normalized,ua,scope);if(used==null||!route.key().equals(used.key()))values.putIfAbsent(route.key(),route);}catch(Exception ignored){}}return new ArrayList<>(values.values());}
@@ -351,7 +362,7 @@ final class LanzouCore extends LanzouNetworkEngine {
   static final Pattern DIRECT_RATE_LIMIT_INFO=Pattern.compile("(?i)请求(?:过多|频繁)|操作频繁|访问(?:过于)?频繁|稍后再试|已达上限|too many|rate.?limit|频率限制");
   static final Pattern DIRECT_RETRY_INFO=Pattern.compile("超时|刷新|重试|网络异常|验证未返回|处理中|等待");
         static final Pattern DIRECT_PASSWORD_INFO=Pattern.compile("密码|提取码|访问码|口令");
-    private static final Pattern DIRECTORY_EMPTY_INFO=Pattern.compile("(?i)(?:^|\\s)(?:没有了|没有更多(?:文件|内容)?|暂无(?:文件|内容)?|无(?:更多)?文件|no\\s*files?|no\\s*more(?:\\s*files?)?|empty)(?:\\s|$)");
+  private static final Pattern DIRECTORY_EMPTY_INFO=Pattern.compile("(?i)(?:^|\\s)(?:没有了|没有更多(?:文件|内容)?|暂无(?:文件|内容)?|无(?:更多)?文件|no\\s*files?|no\\s*more(?:\\s*files?)?|empty)(?:\\s|$)|(?:文件夹|目录)(?:下|内|里)?(?:暂时?)?(?:为空|是空的|没有(?:任何)?(?:文件|内容)|暂无(?:任何)?(?:文件|内容))|(?:空的?|空)(?:文件夹|目录)");
   private static final Pattern HTML_BREAK=Pattern.compile("(?is)<br\\s*/?>");
   private static final Pattern HTML_TAG=Pattern.compile("(?is)<[^>]+>");
   static final Pattern COLLAPSE_WHITESPACE=Pattern.compile("\\s+");
@@ -490,7 +501,8 @@ final class LanzouCore extends LanzouNetworkEngine {
         private final byte[] uaTemplates=new byte[UA_SLOT_COUNT];private final int[] initialIntervals=new int[UA_SLOT_COUNT],nextIntervals=new int[UA_SLOT_COUNT];
         SourceProfile(){}SourceProfile(int hint){applyHint(hint);}
         synchronized String learnedOrigin(int scope){if(scope==UA_SCOPE_DIRECT)return directOrigin;if(scope==UA_SCOPE_API_SEARCH)return apiSearchOrigin;if(scope==UA_SCOPE_DIRECTORY_SEARCH)return directorySearchOrigin;return fileListOrigin;}
-        synchronized void observeRoute(int scope,String origin,byte ua){observeRouteSuccess();String value=origin==null?"":origin;if(scope==UA_SCOPE_DIRECT){directOrigin=value;directUa=ua;if(!value.isEmpty()){directRoutePool.remove(value);directRoutePool.put(value,ua);}}else if(scope==UA_SCOPE_API_SEARCH){apiSearchOrigin=value;searchUa=ua;}else if(scope==UA_SCOPE_DIRECTORY_SEARCH){directorySearchOrigin=value;directoryUa=ua;}else{fileListOrigin=value;directoryUa=ua;}rememberSharedRoute(scope,value,ua);}
+        synchronized void observeRoute(int scope,String origin,byte ua){observeRouteSuccess();rememberRoute(scope,origin,ua);}
+        synchronized void rememberRoute(int scope,String origin,byte ua){String value=origin==null?"":origin;if(scope==UA_SCOPE_DIRECT){directOrigin=value;directUa=ua;if(!value.isEmpty()){directRoutePool.remove(value);directRoutePool.put(value,ua);}}else if(scope==UA_SCOPE_API_SEARCH){apiSearchOrigin=value;searchUa=ua;}else if(scope==UA_SCOPE_DIRECTORY_SEARCH){directorySearchOrigin=value;directoryUa=ua;}else{fileListOrigin=value;directoryUa=ua;}rememberSharedRoute(scope,value,ua);}
         synchronized LinkedHashMap<String,Byte> directRoutes(){return new LinkedHashMap<>(directRoutePool);}
         synchronized byte learnedUa(int scope){if(scope==UA_SCOPE_DIRECT)return directUa;if(scope==UA_SCOPE_API_SEARCH)return searchUa;return directoryUa;}
     private static int uaSlot(byte ua){return ua>=0&&ua<UA_SLOT_COUNT?ua:UA_MOBILE_CHROME;}
@@ -590,7 +602,7 @@ final class LanzouCore extends LanzouNetworkEngine {
   }
   static final class ImportResult { final int added,duplicates,invalid;ImportResult(int added,int duplicates,int invalid){this.added=added;this.duplicates=duplicates;this.invalid=invalid;} }
   static final class AddResult {final int line;final String url;final Models.Source source;final String message;final boolean added,duplicate;AddResult(int line,String url,Models.Source source,String message,boolean added,boolean duplicate){this.line=line;this.url=url;this.source=source==null?null:copySource(source);this.message=message==null?"":message;this.added=added;this.duplicate=duplicate;}}
-  static final class AddBatchResult {final int added,duplicates,failed,childAdded,childDuplicates,childEmpty,childFailed;final List<AddResult> lines;AddBatchResult(int added,int duplicates,int failed,int childAdded,int childDuplicates,int childEmpty,int childFailed,List<AddResult> lines){this.added=added;this.duplicates=duplicates;this.failed=failed;this.childAdded=childAdded;this.childDuplicates=childDuplicates;this.childEmpty=childEmpty;this.childFailed=childFailed;this.lines=Collections.unmodifiableList(lines);}}
+  static final class AddBatchResult {final int added,duplicates,failed,childAdded,childDuplicates,childEmpty,childFailed;final List<AddResult> lines;final List<String> childFailures;final String verificationUrl;AddBatchResult(int added,int duplicates,int failed,int childAdded,int childDuplicates,int childEmpty,int childFailed,List<AddResult> lines){this(added,duplicates,failed,childAdded,childDuplicates,childEmpty,childFailed,lines,"",Collections.emptyList());}AddBatchResult(int added,int duplicates,int failed,int childAdded,int childDuplicates,int childEmpty,int childFailed,List<AddResult> lines,String verificationUrl){this(added,duplicates,failed,childAdded,childDuplicates,childEmpty,childFailed,lines,verificationUrl,Collections.emptyList());}AddBatchResult(int added,int duplicates,int failed,int childAdded,int childDuplicates,int childEmpty,int childFailed,List<AddResult> lines,String verificationUrl,List<String> childFailures){this.added=added;this.duplicates=duplicates;this.failed=failed;this.childAdded=childAdded;this.childDuplicates=childDuplicates;this.childEmpty=childEmpty;this.childFailed=childFailed;this.lines=Collections.unmodifiableList(lines);this.verificationUrl=verificationUrl==null?"":verificationUrl;this.childFailures=childFailures==null?Collections.emptyList():Collections.unmodifiableList(new ArrayList<>(childFailures));}}
   interface AddProgress {void onProgress(int done,int total,String url,boolean success);}
   interface IndexProgress {
     /** Kept for existing callers; {@code source} is a display label only. */
@@ -643,7 +655,7 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static volatile SearchLocalSeam searchLocalSeam;
   private static volatile ConnectionOpener connectionOpener;
   static void setSearchSeams(SearchSourceSeam sources,SearchLocalSeam local,ConnectionOpener opener){searchSourceSeam=sources;searchLocalSeam=local;connectionOpener=opener;}
-  static void clearSearchSeams(){searchSourceSeam=null;searchLocalSeam=null;connectionOpener=null;}
+  static void clearSearchSeams(){searchSourceSeam=null;searchLocalSeam=null;connectionOpener=null;FOLDER_BATCH_COOLDOWN_UNTIL.set(0);FOLDER_BATCH_PRESSURE_STREAK.set(0);FOLDER_BATCH_SUCCESS_STREAK.set(0);}
   static HttpURLConnection openHttp(java.net.URL url)throws java.io.IOException{return openHttp(url,false);}
   static HttpURLConnection openHttp(java.net.URL url,boolean lenientTls)throws java.io.IOException{
     ConnectionOpener opener=connectionOpener;HttpURLConnection connection=opener==null?(HttpURLConnection)url.openConnection():opener.open(url);
@@ -707,10 +719,10 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static final class BaseOriginProbeCandidate{final String origin;final int uaPreset;BaseOriginProbeCandidate(String origin,int uaPreset){this.origin=origin;this.uaPreset=uaPreset;}}
   static final class BaseOriginProbe{final String origin;final long latencyMillis;final boolean available,challenge,referenceTested,referenceReachable;final int uaPreset;BaseOriginProbe(String origin,long latencyMillis,boolean available,boolean challenge,boolean referenceTested,boolean referenceReachable){this(origin,latencyMillis,available,challenge,referenceTested,referenceReachable,-1);}BaseOriginProbe(String origin,long latencyMillis,boolean available,boolean challenge,boolean referenceTested,boolean referenceReachable,int uaPreset){this.origin=origin;this.latencyMillis=latencyMillis;this.available=available;this.challenge=challenge;this.referenceTested=referenceTested;this.referenceReachable=referenceReachable;this.uaPreset=uaPreset;}}
   interface BaseOriginProbeProgress{void onResult(BaseOriginProbe result,int done,int total);}
-  private static final class BatchSource {final int line;String url,password,error;Models.Source source;boolean added,duplicate,child;BatchSource(int line){this.line=line;}}
+  private static final class BatchSource {final int line;String url,password,error;Throwable failure;Models.Source source;boolean added,duplicate,child;BatchSource(int line){this.line=line;}}
   private static final class TextMatch{final int start,end;final String value;TextMatch(int start,int end,String value){this.start=start;this.end=end;this.value=value;}}
-  private static final class BatchProbeResult {final BatchSource row;final Models.Source source;final String error;BatchProbeResult(BatchSource row,Models.Source source,String error){this.row=row;this.source=source;this.error=error;}}
-  private static final class ChildDiscovery {final List<BatchSource> rows=new ArrayList<>();int empty,failed;}
+  private static final class BatchProbeResult {final BatchSource row;final Models.Source source;final String error;final Throwable failure;BatchProbeResult(BatchSource row,Models.Source source,String error,Throwable failure){this.row=row;this.source=source;this.error=error;this.failure=failure;}}
+  private static final class ChildDiscovery {final List<BatchSource> rows=new ArrayList<>();final List<String> failureDetails=new ArrayList<>();int empty,failed;Throwable failure;}
     private static final class FolderSeed {final Models.Item item;final String path;final boolean root;final String parentId;FolderSeed(Models.Item item,String path,boolean root){this(item,path,root,"");}FolderSeed(Models.Item item,String path,boolean root,String parentId){this.item=item;this.path=path;this.root=root;this.parentId=parentId==null?"":parentId;}}
   private static final class ChildScanResult {final FolderSeed seed;final List<Models.Item> children;final boolean nonempty;final Exception error;ChildScanResult(FolderSeed seed,List<Models.Item> children,boolean nonempty,Exception error){this.seed=seed;this.children=children;this.nonempty=nonempty;this.error=error;}}
   private interface ItemBatch { void accept(List<Models.Item> items); }
@@ -908,11 +920,11 @@ final class LanzouCore extends LanzouNetworkEngine {
     int limit=adaptiveSourceWorkers(concurrency,pending.size());
     ExecutorService workers=pending.isEmpty()?null:Executors.newFixedThreadPool(Math.max(1,limit));ExecutorCompletionService<BatchProbeResult> completed=workers==null?null:new ExecutorCompletionService<>(workers);List<Future<BatchProbeResult>> futures=new ArrayList<>();
     try{
-      if(completed!=null)for(BatchSource row:pending)futures.add(completed.submit(()->{try{return new BatchProbeResult(row,resolveUserSource(row.url,row.password,parseDescription),null);}catch(Exception error){return new BatchProbeResult(row,null,safeBatchError(error));}}));
-      for(int done=1;done<=pending.size();done++){BatchProbeResult result;try{result=completed.take().get();}catch(ExecutionException impossible){throw new IllegalStateException(impossible);}result.row.source=result.source;result.row.error=result.error;if(progress!=null)try{progress.onProgress(done,pending.size(),result.row.url,result.error==null);}catch(RuntimeException ignored){}}
+      if(completed!=null)for(BatchSource row:pending)futures.add(completed.submit(()->{try{return new BatchProbeResult(row,resolveUserSource(row.url,row.password,parseDescription),null,null);}catch(Exception error){return new BatchProbeResult(row,null,safeBatchError(error),error);}}));
+      for(int done=1;done<=pending.size();done++){BatchProbeResult result;try{result=completed.take().get();}catch(ExecutionException impossible){throw new IllegalStateException(impossible);}result.row.source=result.source;result.row.error=result.error;result.row.failure=result.failure;if(progress!=null)try{progress.onProgress(done,pending.size(),result.row.url,result.error==null);}catch(RuntimeException ignored){}}
     }finally{for(Future<?> future:futures)if(!future.isDone())future.cancel(true);if(workers!=null)workers.shutdownNow();}
-    ChildDiscovery discovered=new ChildDiscovery();if(discoverNonEmptyChildren){List<BatchSource> roots=new ArrayList<>(rows);for(BatchSource row:roots)if(row.source!=null&&row.error==null)try{ChildDiscovery value=discoverChildSources(row.source,row.line);discovered.rows.addAll(value.rows);discovered.empty+=value.empty;discovered.failed+=value.failed;}catch(Exception error){discovered.failed++;}rows.addAll(discovered.rows);pending.addAll(discovered.rows);}
-    commitUserSourceBatch(pending);return batchResult(rows,discovered.empty,discovered.failed);
+    ChildDiscovery discovered=new ChildDiscovery();if(discoverNonEmptyChildren){List<BatchSource> roots=new ArrayList<>(rows);for(BatchSource row:roots)if(row.source!=null&&row.error==null)try{ChildDiscovery value=discoverChildSources(row.source,row.line);discovered.rows.addAll(value.rows);discovered.failureDetails.addAll(value.failureDetails);discovered.empty+=value.empty;discovered.failed+=value.failed;if(discovered.failure==null)discovered.failure=value.failure;}catch(Exception error){discovered.failed++;if(discovered.failure==null)discovered.failure=error;}rows.addAll(discovered.rows);pending.addAll(discovered.rows);}
+    commitUserSourceBatch(pending);return batchResult(rows,discovered.empty,discovered.failed,discovered.failure,discovered.failureDetails);
   }
 
   /** Extract links and labelled passwords from arbitrary prose; line breaks are only a readability hint. */
@@ -926,15 +938,275 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static int trimSmartLinkEnd(String raw,int start,int end){while(end>start&&".,;:!?)]}，。；：！？）】》".indexOf(raw.charAt(end-1))>=0)end--;return end;}
   private static int lineNumberAt(String raw,int offset){int line=1;for(int i=0;i<offset&&i<raw.length();i++)if(raw.charAt(i)=='\n')line++;return line;}
 
-  private ChildScanResult scanChildFolder(FolderSeed seed){boolean nonempty=false;int firstApiFolderCount=0;List<Models.Item> children=new ArrayList<>();long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(METADATA_BROWSE_TIMEOUT_MS);try{Set<String> seenPageItems=new HashSet<>();Set<String> pageFingerprints=new HashSet<>();for(int page=1;;page++){Models.Folder listing=browsePage(seed.item.url,seed.item.password,true,page,deadline,true);if(page==1)firstApiFolderCount=listing.apiFolderCount;if(!listing.items.isEmpty())nonempty=true;List<Models.Item> fresh=new ArrayList<>();for(Models.Item item:listing.items){String key=firstNonEmpty(item.url,item.shareUrl);if(!key.isEmpty()&&!seenPageItems.add(key))continue;fresh.add(item);if(item.folder){inherit(item,seed.item);children.add(item);}}if(!listing.hasMore)break;if(fresh.isEmpty()||!pageFingerprints.add(pageFingerprint(fresh)))throw new IOException("目录文件列表停滞：第 "+page+" 页没有新增进展，未完整展开");}if(firstApiFolderCount>=PAGE_SIZE){DirectLink session=browseSession(seed.item.url,seed.item.password,deadline,false);SourceProfile profile=sourceProfile(seed.item.url);Set<String> folderFingerprints=new HashSet<>();for(int page=2;;page++){int[] count={0};List<Models.Item> batch=apiFolders(session,deadline,page,true,count,profile);if(!batch.isEmpty())nonempty=true;for(Models.Item item:batch){inherit(item,seed.item);children.add(item);}if(count[0]<PAGE_SIZE)break;if(batch.isEmpty()||!folderFingerprints.add(pageFingerprint(batch)))throw new IOException("目录子文件夹列表停滞：第 "+page+" 页没有新增进展，未完整展开");}}return new ChildScanResult(seed,children,nonempty,null);}catch(Exception error){return new ChildScanResult(seed,children,nonempty,error);}}
+  /**
+   * Directory reads are cheap to replay once, but a replay must never hide a password, cancellation,
+   * verification or page-capability result. Keep the retry budget at one request per scan point.
+   */
+  private static boolean retryableFolderRead(Exception error){
+    boolean retry=false;
+    for(Throwable value=error;value!=null;value=value.getCause()){
+      if(value instanceof InterruptedException||value instanceof ShareCancelledException||value instanceof UserVerificationRequiredException||value instanceof DirectPasswordException||value instanceof LockedDirectorySourceException||value instanceof SourceCollectionException||value instanceof SearchCancelled)return false;
+      if(value instanceof PageCapabilityException){
+        String message=value.getMessage()==null?"":value.getMessage().toLowerCase(Locale.ROOT);
+        if(!(message.equals("http 403")||message.equals("http 409")||message.equals("http 429")||message.equals("http 503")))return false;
+        retry=true;
+      }
+      if(value instanceof RecoverableBrowseException||value instanceof PageRateLimitedException||value instanceof SocketTimeoutException)retry=true;
+      if(value instanceof DirectRetryException&&((DirectRetryException)value).rateLimited)retry=true;
+      String message=value.getMessage();
+      if(message==null)continue;
+      String folded=message.toLowerCase(Locale.ROOT);
+      if(folded.contains("请刷新")||folded.contains("刷新后重试")||folded.contains("稍后")||folded.contains("重试")||folded.contains("请求过快")||folded.contains("操作失败")||folded.contains("频率")||folded.contains("超时")||folded.contains("timeout")||folded.contains("network")||folded.contains("reset")||folded.contains("http 403"))retry=true;
+    }
+    return retry;
+  }
+
+  private static String folderFailureLabel(Exception error){
+    if(error instanceof PageCapabilityException&&error.getMessage()!=null&&!error.getMessage().trim().isEmpty())return error.getMessage().trim();
+    return searchFailureReason(error);
+  }
+
+  private static boolean folderSessionRefreshNeeded(Exception error){
+    if(error instanceof RecoverableBrowseException||error instanceof PageRateLimitedException)return true;
+    String message=error==null||error.getMessage()==null?"":error.getMessage().toLowerCase(Locale.ROOT);
+    return message.contains("http 403")||message.contains("http 409")||message.contains("http 429")||message.contains("http 503");
+  }
+
+  private void refreshFolderSessionForRetry(DirectLink session,long deadline,SourceProfile profile,Exception error)throws Exception{
+    if(session==null||!folderSessionRefreshNeeded(error))return;
+    refreshListingSession(session,deadline,profile);
+  }
+
+  private void awaitFolderReadRetry(String url,String password,SourceProfile profile,byte ua,int page,long deadline,Exception error)throws Exception{
+    try{invalidateBrowseSessions(url,password);}catch(Exception ignored){}
+    boolean pressure=routePressureError(error);
+    if(pressure)observeRouteFailure(error);
+    int wait=profile==null?FOLDER_RETRY_WAIT_MIN_MS:profile.backoff(ua,Math.max(1,page));
+    int floor=pressure?1800:FOLDER_RETRY_WAIT_MIN_MS,ceiling=pressure?4200:FOLDER_RETRY_WAIT_MAX_MS;
+    long until=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(Math.max(floor,Math.min(ceiling,wait)));
+    while(System.nanoTime()<until){checkDeadline(deadline);Thread.sleep(60L);}
+  }
+
+  private static long childFolderDeadline(){return System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS);}
+
+  private static void awaitBatchFolderCooldown()throws InterruptedException{
+    while(true){
+      long left=FOLDER_BATCH_COOLDOWN_UNTIL.get()-System.nanoTime();
+      if(left<=0L)return;
+      Thread.sleep(Math.max(1L,Math.min(200L,TimeUnit.NANOSECONDS.toMillis(left))));
+    }
+  }
+
+  private static void noteBatchFolderPressure(Exception error){
+    observeRouteFailure(error);
+    FOLDER_BATCH_SUCCESS_STREAK.set(0);
+    long now=System.nanoTime(),current=FOLDER_BATCH_COOLDOWN_UNTIL.get();
+    if(current>now)return;
+    int streak=FOLDER_BATCH_PRESSURE_STREAK.updateAndGet(value->Math.min(8,value+1));
+    long unit=error instanceof PageRateLimitedException?1500L:900L;
+    long until=now+TimeUnit.MILLISECONDS.toNanos(Math.min(4500L,unit*streak));
+    FOLDER_BATCH_COOLDOWN_UNTIL.accumulateAndGet(until,(left,right)->Math.max(left,right));
+  }
+
+  private static void noteBatchFolderSuccess(){
+    if(FOLDER_BATCH_SUCCESS_STREAK.incrementAndGet()>=6){
+      FOLDER_BATCH_SUCCESS_STREAK.set(0);
+      FOLDER_BATCH_PRESSURE_STREAK.updateAndGet(value->Math.max(0,value-1));
+    }
+    observeRouteSuccess();
+  }
+
+  private void prepareBatchFolderRetry(FolderSeed seed,Exception error)throws InterruptedException{
+    try{invalidateBrowseSessions(seed.item.url,seed.item.password);}catch(Exception ignored){}
+    if(routePressureError(error)){
+      noteBatchFolderPressure(error);
+      awaitBatchFolderCooldown();
+      Thread.sleep(ThreadLocalRandom.current().nextInt(0,180));
+      return;
+    }
+    Thread.sleep(ThreadLocalRandom.current().nextLong(FOLDER_RETRY_WAIT_MIN_MS,FOLDER_RETRY_WAIT_MAX_MS+1L));
+    awaitBatchFolderCooldown();
+  }
+
+  private Models.Folder readChildPage(FolderSeed seed,int page)throws Exception{
+    return browsePage(seed.item.url,seed.item.password,true,page,childFolderDeadline(),true);
+  }
+
+  private DirectLink openChildFolderSession(FolderSeed seed)throws Exception{
+    return browseSession(seed.item.url,seed.item.password,childFolderDeadline(),false);
+  }
+
+  private List<Models.Item> readChildApiPage(DirectLink session,int page,int[] count,SourceProfile profile)throws Exception{
+    return apiFolders(session,childFolderDeadline(),page,true,count,profile);
+  }
+
+  private Models.Folder readCollectionPage(Models.Item folder,int page,long deadline)throws Exception{
+    try{return browsePage(folder.url,folder.password,true,page,deadline,true);}
+    catch(Exception error){
+      if(!retryableFolderRead(error))throw error;
+      awaitFolderReadRetry(folder.url,folder.password,sourceProfile(folder.url),UA_UNKNOWN,page,deadline,error);
+      return browsePage(folder.url,folder.password,true,page,deadline,true);
+    }
+  }
+
+  private DirectLink openCollectionSession(Models.Item folder,long deadline)throws Exception{
+    try{return browseSession(folder.url,folder.password,deadline,false);}
+    catch(Exception error){
+      if(!retryableFolderRead(error))throw error;
+      awaitFolderReadRetry(folder.url,folder.password,sourceProfile(folder.url),UA_UNKNOWN,1,deadline,error);
+      return browseSession(folder.url,folder.password,deadline,false);
+    }
+  }
+
+  private List<Models.Item> readCollectionApiPage(DirectLink session,long deadline,int page,int[] count,SourceProfile profile)throws Exception{
+    try{return apiFolders(session,deadline,page,true,count,profile);}
+    catch(Exception error){
+      if(!retryableFolderRead(error))throw error;
+      awaitFolderReadRetry(session.target.rootUrl,session.metadata==null?"":session.metadata.password,profile,session.ua,page,deadline,error);
+      refreshFolderSessionForRetry(session,deadline,profile,error);
+      return apiFolders(session,deadline,page,true,count,profile);
+    }
+  }
+
+  private ChildScanResult scanChildFolder(FolderSeed seed){
+    boolean nonempty=false;
+    int firstApiFolderCount=0;
+    List<Models.Item> children=new ArrayList<>();
+    try{
+      Set<String> seenPageItems=new HashSet<>();
+      Set<String> pageFingerprints=new HashSet<>();
+      for(int page=1;;page++){
+        Models.Folder listing=readChildPage(seed,page);
+        if(page==1)firstApiFolderCount=listing.apiFolderCount;
+        if(!listing.items.isEmpty())nonempty=true;
+        List<Models.Item> fresh=new ArrayList<>();
+        for(Models.Item item:listing.items){
+          String key=firstNonEmpty(item.url,item.shareUrl);
+          if(!key.isEmpty()&&!seenPageItems.add(key))continue;
+          fresh.add(item);
+          if(item.folder){inherit(item,seed.item);children.add(item);}
+        }
+        if(!listing.hasMore)break;
+        if(fresh.isEmpty()||!pageFingerprints.add(pageFingerprint(fresh)))throw new IOException("目录文件列表停滞：第 "+page+" 页没有新增进展，未完整展开");
+      }
+      if(firstApiFolderCount>=PAGE_SIZE){
+        DirectLink session=openChildFolderSession(seed);
+        SourceProfile profile=sourceProfile(seed.item.url);
+        Set<String> folderFingerprints=new HashSet<>();
+        for(int page=2;;page++){
+          int[] count={0};
+          List<Models.Item> batch=readChildApiPage(session,page,count,profile);
+          if(!batch.isEmpty())nonempty=true;
+          for(Models.Item item:batch){inherit(item,seed.item);children.add(item);}
+          if(count[0]<PAGE_SIZE)break;
+          if(batch.isEmpty()||!folderFingerprints.add(pageFingerprint(batch)))throw new IOException("目录子文件夹列表停滞：第 "+page+" 页没有新增进展，未完整展开");
+        }
+      }
+      return new ChildScanResult(seed,children,nonempty,null);
+    }catch(Exception error){
+      return new ChildScanResult(seed,children,nonempty,error);
+    }
+  }
+
+  private ChildScanResult scanChildFolderWithRetry(FolderSeed seed){
+    ChildScanResult result=null;
+    for(int attempt=1;attempt<=FOLDER_BATCH_READ_ATTEMPTS;attempt++){
+      try{awaitBatchFolderCooldown();}
+      catch(InterruptedException interrupted){Thread.currentThread().interrupt();return new ChildScanResult(seed,Collections.emptyList(),false,interrupted);}
+      result=scanChildFolder(seed);
+      if(result.error==null){
+        noteBatchFolderSuccess();
+        return result;
+      }
+      if(result.error instanceof InterruptedException||!retryableFolderRead(result.error)||attempt==FOLDER_BATCH_READ_ATTEMPTS)return result;
+      try{prepareBatchFolderRetry(seed,result.error);}
+      catch(InterruptedException interrupted){Thread.currentThread().interrupt();return new ChildScanResult(seed,result.children,result.nonempty,interrupted);}
+    }
+    return result==null?new ChildScanResult(seed,Collections.emptyList(),false,new IOException("子目录解析失败")):result;
+  }
   private ChildDiscovery discoverChildSources(Models.Source source,int inputLine)throws Exception{
-        ChildDiscovery out=new ChildDiscovery();if(source==null||source.kind!=Models.SOURCE_OFFICIAL||source.url.isEmpty()||!isLanzouSourceUrl(source.url))return out;Models.Item root=new Models.Item();root.title=source.title;root.url=source.url;root.password=source.password;root.folder=true;ArrayDeque<FolderSeed> pending=new ArrayDeque<>();pending.add(new FolderSeed(root,source.title,true));Set<String> seen=new HashSet<>();
-    while(!pending.isEmpty()){
-      List<FolderSeed> layer=new ArrayList<>();while(!pending.isEmpty()){FolderSeed seed=pending.removeFirst();DirectLink target=parseFolderTarget(seed.item.url);String key=target.rootUrl+'\n'+target.folderId;if(seen.add(key))layer.add(seed);}if(layer.isEmpty())continue;
-      int limit=Math.max(1,adaptiveSourceWorkers(0,layer.size()));ExecutorService workers=Executors.newFixedThreadPool(limit);CompletionService<ChildScanResult> completed=new ExecutorCompletionService<>(workers);IdentityHashMap<FolderSeed,ChildScanResult> results=new IdentityHashMap<>();List<Future<ChildScanResult>> futures=new ArrayList<>(layer.size());
-      try{for(FolderSeed seed:layer)futures.add(completed.submit(()->scanChildFolder(seed)));for(int done=0;done<layer.size();done++){ChildScanResult result;try{result=completed.take().get();}catch(ExecutionException error){Throwable cause=error.getCause();result=new ChildScanResult(layer.get(done),Collections.emptyList(),false,cause instanceof Exception?(Exception)cause:new IOException(cause));}results.put(result.seed,result);}}
-      finally{for(Future<?> future:futures)if(!future.isDone())future.cancel(true);workers.shutdownNow();}
-      for(FolderSeed seed:layer){ChildScanResult result=results.get(seed);if(result==null||result.error!=null){out.failed++;continue;}String identity=redactedFolderIdentity(seed.item.url),seedParent=seed.parentId;if(!seed.root){if(result.nonempty&&!identity.isEmpty()){Models.Source child=new Models.Source();child.id=child.url=identity;child.password=seed.item.password;child.title=firstNonEmpty(seed.item.title,seed.path);child.searchable=source.searchable;child.childDirectory=true;child.originPath=seed.path;child.originUrl=identity;child.parentId=seedParent;BatchSource row=new BatchSource(inputLine);row.child=true;row.url=child.url;row.password=child.password;row.source=child;out.rows.add(row);}else out.empty++;seedParent=firstNonEmpty(identity,seedParent);}for(Models.Item child:result.children){String path=seed.path.isEmpty()?child.title:seed.path+" / "+child.title;pending.addLast(new FolderSeed(child,path,false,seedParent));}}
+    ChildDiscovery out=new ChildDiscovery();
+    if(source==null||source.kind!=Models.SOURCE_OFFICIAL||source.url.isEmpty()||!isLanzouSourceUrl(source.url))return out;
+    Models.Item root=new Models.Item();
+    root.title=source.title;root.url=source.url;root.password=source.password;root.folder=true;
+    ArrayDeque<FolderSeed> pending=new ArrayDeque<>();
+    pending.add(new FolderSeed(root,source.title,true));
+    Set<String> seen=new HashSet<>();
+    boolean stop=false;
+    while(!pending.isEmpty()&&!stop){
+      List<FolderSeed> layer=new ArrayList<>();
+      while(!pending.isEmpty()){
+        FolderSeed seed=pending.removeFirst();
+        DirectLink target=parseFolderTarget(seed.item.url);
+        String key=target.rootUrl+'\n'+target.folderId;
+        if(seen.add(key))layer.add(seed);
+      }
+      if(layer.isEmpty())continue;
+      int maxWorkers=Math.max(1,adaptiveFolderWalkWorkers(layer.size()));
+      ExecutorService workers=Executors.newFixedThreadPool(maxWorkers);
+      CompletionService<ChildScanResult> completed=new ExecutorCompletionService<>(workers);
+      IdentityHashMap<FolderSeed,ChildScanResult> results=new IdentityHashMap<>();
+      IdentityHashMap<Future<ChildScanResult>,FolderSeed> inFlight=new IdentityHashMap<>();
+      int next=0,running=0;
+      try{
+        while(next<layer.size()||running>0){
+          while(!stop&&next<layer.size()&&running<adaptiveFolderWalkWorkers(layer.size())){
+            FolderSeed seed=layer.get(next++);
+            Future<ChildScanResult> future=completed.submit(()->scanChildFolderWithRetry(seed));
+            inFlight.put(future,seed);
+            running++;
+          }
+          if(running==0)break;
+          Future<ChildScanResult> future=completed.take();
+          FolderSeed submitted=inFlight.remove(future);
+          running--;
+          if(submitted==null)continue;
+          ChildScanResult result;
+          try{result=future.get();}
+          catch(CancellationException cancelled){continue;}
+          catch(ExecutionException error){
+            Throwable cause=error.getCause();
+            result=new ChildScanResult(submitted,Collections.emptyList(),false,cause instanceof Exception?(Exception)cause:new IOException(cause));
+          }
+          results.put(result.seed,result);
+          if(result.error!=null&&userVerificationRequired(result.error)!=null){stop=true;break;}
+        }
+      }finally{
+        for(Future<?> future:inFlight.keySet())if(!future.isDone())future.cancel(true);
+        workers.shutdownNow();
+      }
+      for(FolderSeed seed:layer){
+        ChildScanResult result=results.get(seed);
+        if(result==null){
+          if(stop)continue;
+          result=new ChildScanResult(seed,Collections.emptyList(),false,new IOException("子目录解析失败"));
+        }
+        if(result.error!=null){
+          out.failed++;
+          Exception error=result.error;
+          if(out.failure==null)out.failure=error;
+          if(out.failureDetails.size()<24)out.failureDetails.add((seed.path.isEmpty()?seed.item.title:seed.path)+" · "+folderFailureLabel(error));
+          if(userVerificationRequired(error)!=null){stop=true;break;}
+          continue;
+        }
+        String identity=redactedFolderIdentity(seed.item.url),seedParent=seed.parentId;
+        if(!seed.root){
+          if(result.nonempty&&!identity.isEmpty()){
+            Models.Source child=new Models.Source();
+            child.id=child.url=identity;child.password=seed.item.password;
+            child.title=firstNonEmpty(seed.item.title,seed.path);child.searchable=source.searchable;
+            child.childDirectory=true;child.originPath=seed.path;child.originUrl=identity;child.parentId=seedParent;
+            BatchSource row=new BatchSource(inputLine);
+            row.child=true;row.url=child.url;row.password=child.password;row.source=child;
+            out.rows.add(row);
+          }else out.empty++;
+          seedParent=firstNonEmpty(identity,seedParent);
+        }
+        for(Models.Item child:result.children){
+          String path=seed.path.isEmpty()?child.title:seed.path+" / "+child.title;
+          pending.addLast(new FolderSeed(child,path,false,seedParent));
+        }
+      }
     }
     return out;
   }
@@ -1008,10 +1280,23 @@ final class LanzouCore extends LanzouNetworkEngine {
   }
 
   Models.SourceMember probeSingleSource(String rawUrl,String rawPassword)throws Exception{
-    String url=normalizeUserSourceUrl(rawUrl),password=rawPassword==null?"":rawPassword.trim();if(password.length()>64||containsControl(password))throw new IOException("密码格式无效");SourceProfile profile=sourceProfile(url);byte[] candidates=listingUaCandidates(UA_SCOPE_FILE_LIST,profile.directoryUa);ExecutorCompletionService<Models.SourceMember> completed=new ExecutorCompletionService<>(SOURCE_UA_POOL);List<Future<Models.SourceMember>> futures=new ArrayList<>(candidates.length);List<Exception> failures=new ArrayList<>(candidates.length);
-    for(byte ua:candidates){byte selectedUa=ua;futures.add(completed.submit(()->probeSingleSourceUa(url,password,selectedUa)));}
-        try{for(int i=0;i<candidates.length;i++)try{return completed.take().get();}catch(ExecutionException error){Throwable cause=error.getCause();if(cause instanceof LockedDirectorySourceException)throw(LockedDirectorySourceException)cause;if(cause instanceof SourceCollectionException)throw(SourceCollectionException)cause;failures.add(cause instanceof Exception?(Exception)cause:new IOException("单软件源暂不可用",cause));}}finally{for(Future<?> future:futures)if(!future.isDone())future.cancel(true);}
+    String url=normalizeUserSourceUrl(rawUrl),password=rawPassword==null?"":rawPassword.trim();if(password.length()>64||containsControl(password))throw new IOException("密码格式无效");SourceProfile profile=sourceProfile(url);byte[] candidates=listingUaCandidates(UA_SCOPE_FILE_LIST,profile.directoryUa);if(candidates.length==0)throw new IOException("没有可用的蓝奏线路");List<Exception> failures=new ArrayList<>(candidates.length);
+    /* One ordinary probe first: parallel UA fan-out from a cold share looks like a bot burst and
+       turns a healthy public share into a WAF challenge. Only rotate after a real route/UA failure. */
+    try{return probeSingleSourceUa(url,password,candidates[0]);}catch(Exception error){if(stopProbeFanout(error))throw error;failures.add(error);}
+    if(candidates.length<=1)throw preferredProbeError(failures);
+    ExecutorCompletionService<Models.SourceMember> completed=new ExecutorCompletionService<>(SOURCE_UA_POOL);List<Future<Models.SourceMember>> futures=new ArrayList<>(candidates.length-1);
+    for(int i=1;i<candidates.length;i++){byte selectedUa=candidates[i];futures.add(completed.submit(()->probeSingleSourceUa(url,password,selectedUa)));}
+    try{for(int i=1;i<candidates.length;i++)try{return completed.take().get();}catch(ExecutionException error){Throwable cause=error.getCause();if(cause instanceof LockedDirectorySourceException)throw(LockedDirectorySourceException)cause;if(cause instanceof SourceCollectionException)throw(SourceCollectionException)cause;failures.add(cause instanceof Exception?(Exception)cause:new IOException("单软件源暂不可用",cause));}}finally{for(Future<?> future:futures)if(!future.isDone())future.cancel(true);}
     throw preferredProbeError(failures);
+  }
+
+  private static boolean stopProbeFanout(Throwable error){
+    if(userVerificationRequired(error)!=null)return true;
+    for(Throwable value=error;value!=null;value=value.getCause()){
+      if(value instanceof LockedDirectorySourceException||value instanceof SourceCollectionException||value instanceof ShareCancelledException)return true;
+    }
+    return false;
   }
 
     private Models.SourceMember probeSingleSourceUa(String url,String password,byte ua)throws Exception{
@@ -1091,10 +1376,13 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static String firstSoftwareIcon(Models.Source source){if(source==null)return"";for(Models.SourceMember member:source.members)if(member.kind!=Models.MEMBER_FOLDER&&member.kind!=Models.MEMBER_REMOTE_FOLDER&&!member.iconUrl.isEmpty())return member.iconUrl;return"";}
 
   private Models.Source detectSource(String normalized,String pwd)throws Exception{
-    SourceProfile profile=sourceProfile(normalized);byte[] candidates=uaCandidates(UA_SCOPE_FILE_LIST,profile.directoryUa);ExecutorCompletionService<UaProbe> completed=new ExecutorCompletionService<>(SOURCE_UA_POOL);List<Future<UaProbe>> futures=new ArrayList<>(candidates.length);List<UaProbe> probes=new ArrayList<>(candidates.length);int limit=Math.max(1,adaptiveSourceWorkers(0,candidates.length)),next=0,running=0;UaProbe chosen=null;
+    SourceProfile profile=sourceProfile(normalized);byte[] candidates=uaCandidates(UA_SCOPE_FILE_LIST,profile.directoryUa);if(candidates.length==0)throw new IOException("没有可用的蓝奏线路");ExecutorCompletionService<UaProbe> completed=new ExecutorCompletionService<>(SOURCE_UA_POOL);List<Future<UaProbe>> futures=new ArrayList<>(candidates.length);List<UaProbe> probes=new ArrayList<>(candidates.length);int limit=Math.max(1,adaptiveSourceWorkers(0,candidates.length)),next=1,running=0;UaProbe chosen=null;
+    UaProbe first=probeSourceUa(normalized,pwd,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS),candidates[0],true);probes.add(first);if(first.directory&&first.session!=null)chosen=first;
     try{
-      while(next<candidates.length&&running<limit){byte selectedUa=candidates[next++];futures.add(completed.submit(()->probeSourceUa(normalized,pwd,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS),selectedUa)));running++;}
-      while(running>0){UaProbe probe;try{probe=completed.take().get();}catch(ExecutionException error){Throwable cause=error.getCause();probe=new UaProbe();probe.error=cause instanceof Exception?(Exception)cause:new IOException("蓝奏目录暂不可用",cause);}running--;probes.add(probe);if(probe.directory&&probe.session!=null){chosen=probe;break;}if(next<candidates.length){byte selectedUa=candidates[next++];futures.add(completed.submit(()->probeSourceUa(normalized,pwd,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS),selectedUa)));running++;}}
+      if(chosen==null&&!stopProbeFanout(first.error)){
+        while(next<candidates.length&&running<limit){byte selectedUa=candidates[next++];futures.add(completed.submit(()->probeSourceUa(normalized,pwd,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS),selectedUa)));running++;}
+        while(running>0){UaProbe probe;try{probe=completed.take().get();}catch(ExecutionException error){Throwable cause=error.getCause();probe=new UaProbe();probe.error=cause instanceof Exception?(Exception)cause:new IOException("蓝奏目录暂不可用",cause);}running--;probes.add(probe);if(probe.directory&&probe.session!=null){chosen=probe;break;}if(next<candidates.length){byte selectedUa=candidates[next++];futures.add(completed.submit(()->probeSourceUa(normalized,pwd,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS),selectedUa)));running++;}}
+      }
     }finally{for(Future<?> future:futures)if(!future.isDone())future.cancel(true);}
     if(chosen==null)chosen=preferredProbe(probes,false);byte directorySeen=0,directoryAvailable=0,searchSeen=0,searchAvailable=0;for(UaProbe probe:probes){if(probe.ua==UA_UNKNOWN)continue;byte bit=uaBit(probe.ua);if(probe.directory){directorySeen|=bit;directoryAvailable|=bit;}if(probe.search){searchSeen|=bit;searchAvailable|=bit;}}UaProbe preferredSearch=preferredProbe(probes,true);
     synchronized(profile){profile.directorySeen|=directorySeen;profile.directoryAvailable|=directoryAvailable;profile.searchSeen|=searchSeen;profile.searchAvailable|=searchAvailable;if(chosen!=null)profile.directoryUa=chosen.ua;if(preferredSearch!=null)profile.searchUa=preferredSearch.ua;}
@@ -1102,8 +1390,10 @@ final class LanzouCore extends LanzouNetworkEngine {
     String resolved=normalizeUserSourceUrl(session.page.url);Models.Source source=new Models.Source();source.id=source.url=resolved;source.password=pwd;source.title=firstNonEmpty(folder.title,session.metadata.title,resolved);source.publisher=folder.publisher;source.avatarUrl=folder.avatarUrl;source.description=folder.description;source.searchable=chosen.search||preferredSearch!=null;return source;
   }  private static int firstWhitespace(String value){for(int i=0;i<value.length();i++)if(Character.isWhitespace(value.charAt(i)))return i;return-1;}
   private static String safeBatchError(Throwable error){String value=sourceTestError(error).replace('\r',' ').replace('\n',' ').replace('\t',' ').trim();return value.length()>160?value.substring(0,160):value;}
-  private static AddBatchResult batchResult(List<BatchSource> rows){return batchResult(rows,0,0);}
-  private static AddBatchResult batchResult(List<BatchSource> rows,int childEmpty,int childFailed){List<AddResult> results=new ArrayList<>(rows.size());int added=0,duplicates=0,failed=0,childAdded=0,childDuplicates=0;for(BatchSource row:rows){if(row.added){added++;if(row.child)childAdded++;}else if(row.duplicate){duplicates++;if(row.child)childDuplicates++;}else failed++;results.add(new AddResult(row.line,row.url==null?"":row.url,row.source,row.error==null?"":row.error,row.added,row.duplicate));}return new AddBatchResult(added,duplicates,failed,childAdded,childDuplicates,childEmpty,childFailed,results);}
+  private static AddBatchResult batchResult(List<BatchSource> rows){return batchResult(rows,0,0,null);}
+  private static AddBatchResult batchResult(List<BatchSource> rows,int childEmpty,int childFailed){return batchResult(rows,childEmpty,childFailed,null);}
+  private static AddBatchResult batchResult(List<BatchSource> rows,int childEmpty,int childFailed,Throwable discoveredFailure){return batchResult(rows,childEmpty,childFailed,discoveredFailure,Collections.emptyList());}
+  private static AddBatchResult batchResult(List<BatchSource> rows,int childEmpty,int childFailed,Throwable discoveredFailure,List<String> childFailures){List<AddResult> results=new ArrayList<>(rows.size());int added=0,duplicates=0,failed=0,childAdded=0,childDuplicates=0;String verificationUrl="";UserVerificationRequiredException discoveredChallenge=userVerificationRequired(discoveredFailure);if(discoveredChallenge!=null)verificationUrl=discoveredChallenge.url;for(BatchSource row:rows){if(row.added){added++;if(row.child)childAdded++;}else if(row.duplicate){duplicates++;if(row.child)childDuplicates++;}else failed++;UserVerificationRequiredException challenge=userVerificationRequired(row.failure);if(verificationUrl.isEmpty()&&challenge!=null)verificationUrl=firstNonEmpty(challenge.url,row.url);results.add(new AddResult(row.line,row.url==null?"":row.url,row.source,row.error==null?"":row.error,row.added,row.duplicate));}return new AddBatchResult(added,duplicates,failed,childAdded,childDuplicates,childEmpty,childFailed,results,verificationUrl,childFailures);}
 
   List<Models.SourceTestResult> retestSources(Collection<Models.Source> selected,Models.SourceTestProgress progress)throws InterruptedException{return retestSources(selected,0,progress);}
 
@@ -1129,7 +1419,8 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   private static String sourceTestError(Throwable error){for(Throwable value=error;value!=null;value=value.getCause()){if(value instanceof ShareCancelledException)return"分享已取消";if(value instanceof SocketTimeoutException)return"连接超时";if(value instanceof UnknownHostException||value instanceof ConnectException||value instanceof NoRouteToHostException)return"网络连接失败";}String message=error==null?"":error.getMessage();return message==null||message.trim().isEmpty()?"暂时无法连接":message.trim();}
 
-    private UaProbe probeSourceUa(String url,String password,long deadline,byte ua){UaProbe probe=new UaProbe();probe.ua=ua;long started=System.nanoTime();try(NetworkGovernor.Lease ignored=NETWORK_GOVERNOR.acquireForeground(()->Thread.currentThread().isInterrupted())){Models.Folder cached=readFolderCache(url,password,1);if(cached!=null){probe.folder=cached;probe.items=cached.items.size();probe.directory=true;try{probe.session=browseSession(url,password,deadline,false,ua);}catch(Exception error){probe.error=error;}probe.search=probe.session!=null&&hasSearchCapability(probe.session.page);probe.elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started);return probe;}try{PageResult page=browsePageUa(url,password,true,1,deadline,false,sourceProfile(url),ua);probe.folder=page.folder;probe.items=page.folder.items.size();probe.directory=page.usable||page.definitiveEmpty;probe.session=browseSession(url,password,deadline,false,ua);}catch(Exception error){probe.error=error;try{probe.session=browseSession(url,password,deadline,false,ua);}catch(Exception ignoredSession){}}probe.search=probe.session!=null&&hasSearchCapability(probe.session.page);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();probe.error=interrupted;}probe.elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started);return probe;}
+    private UaProbe probeSourceUa(String url,String password,long deadline,byte ua){return probeSourceUa(url,password,deadline,ua,false);}
+    private UaProbe probeSourceUa(String url,String password,long deadline,byte ua,boolean singleRoute){UaProbe probe=new UaProbe();probe.ua=ua;long started=System.nanoTime();try(NetworkGovernor.Lease ignored=NETWORK_GOVERNOR.acquireForeground(()->Thread.currentThread().isInterrupted())){Models.Folder cached=readFolderCache(url,password,1);if(cached!=null){probe.folder=cached;probe.items=cached.items.size();probe.directory=true;try{probe.session=browseSession(url,password,deadline,false,ua);}catch(Exception error){probe.error=error;}probe.search=probe.session!=null&&hasSearchCapability(probe.session.page);probe.elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started);return probe;}try{PageResult page=singleRoute?browsePageUaSingleRoute(url,password,true,1,deadline,false,sourceProfile(url),ua):browsePageUa(url,password,true,1,deadline,false,sourceProfile(url),ua);probe.folder=page.folder;probe.items=page.folder.items.size();probe.directory=page.usable||page.definitiveEmpty;probe.session=browseSession(url,password,deadline,false,ua);}catch(Exception error){probe.error=error;try{probe.session=browseSession(url,password,deadline,false,ua);}catch(Exception ignoredSession){}}probe.search=probe.session!=null&&hasSearchCapability(probe.session.page);}catch(InterruptedException interrupted){Thread.currentThread().interrupt();probe.error=interrupted;}probe.elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started);return probe;}
   private static UaProbe preferredProbe(List<UaProbe> probes,boolean search){UaProbe best=null;for(UaProbe probe:probes){boolean available=search?probe.search:probe.directory;if(!available)continue;if(best==null){best=probe;continue;}if(!search&&probe.items!=best.items){if(probe.items>best.items)best=probe;continue;}if(probe.elapsed<best.elapsed)best=probe;}return best;}
     private static Exception probeFailure(List<UaProbe> probes){List<Exception> errors=new ArrayList<>();for(UaProbe probe:probes)if(probe.error!=null)errors.add(probe.error);if(allShareCancelled(errors))return new ShareCancelledException();for(UaProbe probe:probes)if(probe.error instanceof UserVerificationRequiredException)return probe.error;for(UaProbe probe:probes)if(probe.error!=null&&sourceTestError(probe.error).contains("密码"))return probe.error;for(UaProbe probe:probes)if(probe.error!=null)return probe.error;return new IOException("蓝奏目录暂不可用");}
 
@@ -1483,7 +1774,27 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static int templateNext(byte ua,byte template,byte peerTemplate){if(template==TEMPLATE_CLASSIC)return uaIsDesktop(ua)?CLASSIC_DESKTOP_NEXT_PAGE_INTERVAL_MS:CLASSIC_ANDROID_NEXT_PAGE_INTERVAL_MS;if(template==TEMPLATE_MINIMAL){if(uaIsDesktop(ua))return MINIMAL_DESKTOP_NEXT_PAGE_INTERVAL_MS;return peerTemplate==TEMPLATE_MINIMAL?MINIMAL_ANDROID_NEXT_PAGE_INTERVAL_MS:CLASSIC_REFLOW_ANDROID_NEXT_PAGE_INTERVAL_MS;}return UNKNOWN_NEXT_PAGE_INTERVAL_MS;}  /** Automatic request width follows CPU, heap headroom and route pressure. */
                                                                                                 static int adaptiveNetworkWorkers(int taskCount){if(taskCount<=1)return Math.max(1,taskCount);Runtime runtime=Runtime.getRuntime();int processors=Math.max(1,runtime.availableProcessors());long maxMiB=Math.max(1L,runtime.maxMemory()/(1024L*1024L)),usedMiB=Math.max(0L,(runtime.totalMemory()-runtime.freeMemory())/(1024L*1024L));long headroomMiB=Math.max(32L,maxMiB-usedMiB),usableMiB=Math.max(64L,Math.min(maxMiB,headroomMiB+maxMiB/4L));long requestsPerCore=Math.max(8L,usableMiB/8L);double pressureFactor=1d/Math.sqrt(1d+Math.max(0,ROUTE_PRESSURE.get()));long capacity=Math.max(1L,(long)(long)Math.floor(2d*processors*requestsPerCore*pressureFactor));/* More than this only multiplies WAF challenges without raising throughput. */capacity=Math.min(capacity,64L);return(int)Math.max(1L,Math.min((long)taskCount,Math.min((long)Integer.MAX_VALUE,capacity)));}
   /** Full-source search talks to one site family; keep it well below the global transfer budget. */
-  static int adaptiveSearchHttpWorkers(int taskCount){if(taskCount<=0)return 0;Runtime runtime=Runtime.getRuntime();int processors=Math.max(1,runtime.availableProcessors());long maxMiB=Math.max(1L,runtime.maxMemory()/(1024L*1024L)),usedMiB=Math.max(0L,(runtime.totalMemory()-runtime.freeMemory())/(1024L*1024L)),availableMiB=Math.max(24L,maxMiB-usedMiB);int cpu=Math.max(4,Math.min(24,processors*3));int memory=Math.max(3,(int)(availableMiB/16L));int limit=Math.max(2,Math.min(cpu,memory));return Math.max(1,Math.min(taskCount,limit));}
+  static int adaptiveSearchHttpWorkers(int taskCount){
+    if(taskCount<=0)return 0;
+    Runtime runtime=Runtime.getRuntime();
+    int processors=Math.max(1,runtime.availableProcessors());
+    long maxMiB=Math.max(1L,runtime.maxMemory()/(1024L*1024L)),usedMiB=Math.max(0L,(runtime.totalMemory()-runtime.freeMemory())/(1024L*1024L)),availableMiB=Math.max(24L,maxMiB-usedMiB);
+    int cpu=Math.max(4,Math.min(24,processors*3));
+    int memory=Math.max(3,(int)(availableMiB/16L));
+    int sameSite=Math.max(4,Math.min(12,processors*2));
+    int limit=Math.max(2,Math.min(cpu,Math.min(memory,sameSite)));
+    double pressureFactor=1d/Math.sqrt(1d+Math.max(0,ROUTE_PRESSURE.get()));
+    int adjusted=Math.max(1,(int)Math.floor(limit*pressureFactor));
+    return Math.max(1,Math.min(taskCount,adjusted));
+  }
+  /** Batch folder walks stay below the normal search burst and shrink immediately under pressure. */
+  private static int adaptiveFolderWalkWorkers(int taskCount){
+    if(taskCount<=0)return 0;
+    int adaptive=Math.min(FOLDER_BATCH_WORKER_CAP,adaptiveSearchHttpWorkers(taskCount));
+    int streak=FOLDER_BATCH_PRESSURE_STREAK.get();
+    int pressureCap=streak>=6?1:streak>=3?2:FOLDER_BATCH_WORKER_CAP;
+    return Math.max(1,Math.min(taskCount,Math.min(adaptive,pressureCap)));
+  }
   
 
       static int adaptiveRequestedWorkers(int requested,int taskCount){if(taskCount<=0)return 0;int demand=requested<=0?taskCount:Math.min(Math.max(1,requested),taskCount);return Math.max(1,Math.min(demand,adaptiveNetworkWorkers(demand)));}
@@ -1518,7 +1829,20 @@ final class LanzouCore extends LanzouNetworkEngine {
     }
     return adaptiveSourceWorkers(0,Math.min(origins.size(),Math.max(2,agents.size())));
   }
-  private static boolean allShareCancelled(Collection<? extends Throwable> errors){boolean any=false;for(Throwable error:errors){if(error==null)continue;any=true;boolean found=false;for(Throwable value=error;value!=null;value=value.getCause())if(value instanceof ShareCancelledException){found=true;break;}if(!found)return false;}return any;}  static boolean routePressureError(Exception error){if(error==null)return false;DirectRetryException direct=directRetry(error);if(direct!=null&&direct.rateLimited)return true;if(error instanceof PageRateLimitedException)return true;if(userVerificationRequired(error)!=null)return false;String message=sourceTestError(error).toLowerCase(Locale.ROOT);return message.contains("频率")||message.contains("429")||message.contains("503")||message.contains("too many requests")||message.contains("rate limit");}
+  private static boolean allShareCancelled(Collection<? extends Throwable> errors){boolean any=false;for(Throwable error:errors){if(error==null)continue;any=true;boolean found=false;for(Throwable value=error;value!=null;value=value.getCause())if(value instanceof ShareCancelledException){found=true;break;}if(!found)return false;}return any;}
+  static boolean routePressureError(Exception error){
+    if(error==null)return false;
+    DirectRetryException direct=directRetry(error);
+    if(direct!=null&&direct.rateLimited)return true;
+    if(error instanceof PageRateLimitedException)return true;
+    if(error instanceof PageCapabilityException){
+      String value=String.valueOf(error.getMessage()).toLowerCase(Locale.ROOT);
+      return value.equals("http 403")||value.equals("http 409")||value.equals("http 429")||value.equals("http 503");
+    }
+    if(userVerificationRequired(error)!=null)return false;
+    String message=sourceTestError(error).toLowerCase(Locale.ROOT);
+    return message.contains("频率")||message.contains("403")||message.contains("429")||message.contains("503")||message.contains("too many requests")||message.contains("rate limit");
+  }
   private static final java.util.concurrent.atomic.AtomicLong ROUTE_PRESSURE_AT=new java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis());
   /** Verification pages are per-source blocks, not upstream throttling; letting them inflate pressure collapsed search concurrency. */
   private static void decayRoutePressure(){long now=System.currentTimeMillis(),last=ROUTE_PRESSURE_AT.getAndSet(now);if(last<=0L)return;long elapsed=now-last;if(elapsed<250L)return;int steps=(int)Math.min(64L,elapsed/250L);if(steps>0)ROUTE_PRESSURE.updateAndGet(value->Math.max(0,value-steps));}
@@ -2335,12 +2659,257 @@ final class LanzouCore extends LanzouNetworkEngine {
   /** Bumps retry counters and returns the source ids the caller should re-walk. */
   List<String> markIndexFailuresRetried(java.util.Collection<String> sourceIds){Set<String> ids=directoryIndexWorkIds();if(ids==null)return indexFailureStore().markRetry(sourceIds);LinkedHashSet<String> scoped=new LinkedHashSet<>();if(sourceIds!=null)for(String id:sourceIds)if(id!=null&&ids.contains(id))scoped.add(id);return indexFailureStore().markRetry(scoped);}
   private int indexDirectorySourceResult(List<Models.Source> sources,int index,long retentionMillis,boolean recursiveFolders,boolean foreground,IndexProgress progress,java.util.concurrent.atomic.AtomicInteger done,int total,long generation){Models.Source source=sources.get(index);String name=source.title,identity=sourceId(source);IndexTrace trace=indexTrace.get();if(generation!=indexGeneration.get()||indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted()){indexTrace.remove();indexFailureStore().flush();return INDEX_RESULT_CANCELLED;}try{if(indexDirectorySource(source,retentionMillis,recursiveFolders,foreground,progress,done,total,generation))return index;return-index-1;}catch(InterruptedException error){Thread.currentThread().interrupt();return INDEX_RESULT_CANCELLED;}catch(Exception error){if(generation!=indexGeneration.get()||indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted())return INDEX_RESULT_CANCELLED;String reason=searchFailureReason(error);IndexEvent.Failure failure=new IndexEvent.Failure(identity,name,trace.folder,trace.stage,trace.page,0,reason,IndexFailureStore.errorCode(error),IndexFailureStore.retryable(error),System.currentTimeMillis());indexFailureStore().record(failure);if(progress!=null)progress.onFailure(failure);return-index-1;}finally{indexTrace.remove();indexFailureStore().flush();}}
+  private static final class IndexFolderPage {
+    final int page;
+    final List<Models.Item> items;
+    final boolean hasMore;
+    final boolean firstPage;
+    IndexFolderPage(int page,List<Models.Item> items,boolean hasMore,boolean firstPage){
+      this.page=page;this.items=items;this.hasMore=hasMore;this.firstPage=firstPage;
+    }
+  }
+
+  private static final class IndexFolderScan {
+    final FolderSeed seed;
+    final List<IndexFolderPage> pages=new ArrayList<>();
+    final List<Models.Item> extraItems=new ArrayList<>();
+    final List<Models.Item> childFolders=new ArrayList<>();
+    Exception error;
+    int errorPage=1;
+    String errorStage=IndexEvent.STAGE_LIST;
+    IndexFolderScan(FolderSeed seed){this.seed=seed;}
+  }
+
+  private void checkIndexWalk(long generation)throws InterruptedException{
+    if(generation!=indexGeneration.get())throw new InterruptedException("索引任务已被新一代索引取代");
+    if(indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted())throw new InterruptedException();
+  }
+
+  private Models.Folder readIndexListingOnce(FolderSeed seed,int page,boolean foreground)throws Exception{
+    BooleanSupplier cancelled=()->indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted();
+    try(NetworkGovernor.Lease ignored=foreground?NETWORK_GOVERNOR.acquireForeground(cancelled):NETWORK_GOVERNOR.acquireBackground(cancelled)){
+      IndexPageSource seam=indexPageSource;
+      long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS);
+      return seam==null?browsePage(seed.item.url,seed.item.password,true,page,deadline):seam.list(seed.item.url,seed.item.password,page);
+    }
+  }
+
+  private Models.Folder readIndexListing(FolderSeed seed,int page,long generation,boolean foreground)throws Exception{
+    try{return readIndexListingOnce(seed,page,foreground);}
+    catch(Exception error){
+      if(!retryableFolderRead(error))throw error;
+      checkIndexWalk(generation);
+      awaitFolderReadRetry(seed.item.url,seed.item.password,sourceProfile(seed.item.url),UA_UNKNOWN,page,NO_DEADLINE,error);
+      checkIndexWalk(generation);
+      return readIndexListingOnce(seed,page,foreground);
+    }
+  }
+
+  private DirectLink readIndexFolderSessionOnce(FolderSeed seed,boolean foreground)throws Exception{
+    BooleanSupplier cancelled=()->indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted();
+    try(NetworkGovernor.Lease ignored=foreground?NETWORK_GOVERNOR.acquireForeground(cancelled):NETWORK_GOVERNOR.acquireBackground(cancelled)){
+      long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS);
+      return browseSession(seed.item.url,seed.item.password,deadline,false);
+    }
+  }
+
+  private DirectLink openIndexFolderSession(FolderSeed seed,long generation,boolean foreground)throws Exception{
+    try{return readIndexFolderSessionOnce(seed,foreground);}
+    catch(Exception error){
+      if(!retryableFolderRead(error))throw error;
+      checkIndexWalk(generation);
+      awaitFolderReadRetry(seed.item.url,seed.item.password,sourceProfile(seed.item.url),UA_UNKNOWN,1,NO_DEADLINE,error);
+      checkIndexWalk(generation);
+      return readIndexFolderSessionOnce(seed,foreground);
+    }
+  }
+
+  private List<Models.Item> readIndexFolderApiPageOnce(DirectLink session,int page,int[] count,SourceProfile profile,boolean foreground)throws Exception{
+    BooleanSupplier cancelled=()->indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted();
+    try(NetworkGovernor.Lease ignored=foreground?NETWORK_GOVERNOR.acquireForeground(cancelled):NETWORK_GOVERNOR.acquireBackground(cancelled)){
+      long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS);
+      return apiFolders(session,deadline,page,true,count,profile);
+    }
+  }
+
+  private List<Models.Item> readIndexFolderApiPage(DirectLink session,int page,int[] count,SourceProfile profile,boolean foreground,long generation)throws Exception{
+    try{return readIndexFolderApiPageOnce(session,page,count,profile,foreground);}
+    catch(Exception error){
+      if(!retryableFolderRead(error))throw error;
+      checkIndexWalk(generation);
+      awaitFolderReadRetry(session.target.rootUrl,session.metadata==null?"":session.metadata.password,profile,session.ua,page,NO_DEADLINE,error);
+      checkIndexWalk(generation);
+      refreshFolderSessionForRetry(session,System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(SOURCE_PROBE_TIMEOUT_MS),profile,error);
+      return readIndexFolderApiPageOnce(session,page,count,profile,foreground);
+    }
+  }
+
+  /** Fetches one independent folder tree. Folder pages stay ordered; separate folders run in parallel. */
+  private IndexFolderScan scanIndexFolder(FolderSeed seed,long generation,boolean foreground){
+    IndexFolderScan out=new IndexFolderScan(seed);
+    int firstApiFolderCount=0;
+    Set<String> seenPageItems=new HashSet<>(),pageFingerprints=new HashSet<>();
+    try{
+      for(int page=1;;page++){
+        checkIndexWalk(generation);
+        awaitIndexResume();
+        checkIndexWalk(generation);
+        out.errorPage=page;
+        out.errorStage=page==1?IndexEvent.STAGE_PROBE:IndexEvent.STAGE_LIST;
+        Models.Folder listing=readIndexListing(seed,page,generation,foreground);
+        checkIndexWalk(generation);
+        List<Models.Item> pageItems=new ArrayList<>(listing.items.size());
+        for(Models.Item raw:listing.items){
+          String key=firstNonEmpty(raw.url,raw.shareUrl);
+          if(!key.isEmpty()&&!seenPageItems.add(key))continue;
+          Models.Item item=copyItem(raw);
+          inherit(item,seed.item);
+          pageItems.add(item);
+          if(item.folder)out.childFolders.add(item);
+        }
+        if(page==1)firstApiFolderCount=listing.apiFolderCount;
+        boolean stalled=listing.hasMore&&(pageItems.isEmpty()||!pageFingerprints.add(pageFingerprint(pageItems)));
+        out.pages.add(new IndexFolderPage(page,pageItems,listing.hasMore,page==1));
+        if(stalled){
+          out.errorPage=page;out.errorStage=IndexEvent.STAGE_LIST;
+          throw new IOException("页面停滞：未取得新进展，索引未完整");
+        }
+        if(!listing.hasMore)break;
+      }
+      if(firstApiFolderCount>=PAGE_SIZE){
+        checkIndexWalk(generation);
+        out.errorPage=1;out.errorStage=IndexEvent.STAGE_FOLDER;
+        DirectLink session=openIndexFolderSession(seed,generation,foreground);
+        SourceProfile profile=sourceProfile(seed.item.url);
+        Set<String> apiFingerprints=new HashSet<>();
+        for(int page=2;page<=100;page++){
+          checkIndexWalk(generation);
+          out.errorPage=page;out.errorStage=IndexEvent.STAGE_FOLDER;
+          int[] count={0};
+          List<Models.Item> children=readIndexFolderApiPage(session,page,count,profile,foreground,generation);
+          checkIndexWalk(generation);
+          boolean stalled=count[0]>=PAGE_SIZE&&(children.isEmpty()||!apiFingerprints.add(pageFingerprint(children)));
+          if(stalled)throw new IOException("目录子文件夹列表停滞：第 "+page+" 页没有新增进展，未完整展开");
+          for(Models.Item raw:children){
+            String key=firstNonEmpty(raw.url,raw.shareUrl);
+            if(!key.isEmpty()&&!seenPageItems.add(key))continue;
+            Models.Item item=copyItem(raw);
+            inherit(item,seed.item);
+            out.extraItems.add(item);
+            if(item.folder)out.childFolders.add(item);
+          }
+          if(count[0]<PAGE_SIZE)break;
+          if(page==100)throw new IOException("目录子文件夹列表超过100页仍未完全展开");
+        }
+      }
+    }catch(Exception error){
+      out.error=error;
+    }
+    return out;
+  }
+
+  private static boolean enqueueIndexFolder(Deque<FolderSeed> folders,Set<String> seen,Models.Item item,Models.Item parent,String path){
+    if(item==null||item.url==null||item.url.isEmpty())return false;
+    inherit(item,parent);
+    String key=searchFolderKey(item.url);
+    if(!seen.add(key))return false;
+    folders.addLast(new FolderSeed(item,path,false));
+    return true;
+  }
+
+  private void recordIndexFailure(String sourceIdentity,String sourceName,FolderSeed seed,Exception error,int page,String stage,IndexProgress progress){
+    String reason=searchFailureReason(error);
+    IndexEvent.Failure failure=new IndexEvent.Failure(sourceIdentity,sourceName,seed==null?"":seed.path,stage,page,0,reason,IndexFailureStore.errorCode(error),IndexFailureStore.retryable(error),System.currentTimeMillis());
+    indexFailureStore().record(failure);
+    if(progress!=null)progress.onFailure(failure);
+  }
+
   private boolean indexDirectorySource(Models.Source source,long retentionMillis,boolean recursiveFolders,boolean foreground,IndexProgress progress,java.util.concurrent.atomic.AtomicInteger done,int total,long generation)throws Exception{
-    String sourceIdentity=sourceId(source);ArrayDeque<Models.Item> folders=new ArrayDeque<>();ArrayDeque<String> paths=new ArrayDeque<>();Set<String> seenFolders=new HashSet<>();int flushItems=searchIndexFlushItems();List<Models.Item> pendingIndex=new ArrayList<>(flushItems);Models.Item root=new Models.Item();root.title=source.title;root.url=root.shareUrl=source.url;root.password=source.password;root.folder=true;root.source=source.title;root.sourceId=sourceIdentity;if(enqueueFolder(folders,seenFolders,root,null))paths.add("");
-    IndexTrace trace=indexTrace.get();long startedNanos=System.nanoTime();int pagesDone=0,itemsDone=0;
-    try{String stallFolder=null;int stallPage=0;while(!folders.isEmpty()){Models.Item folder=folders.removeFirst();String parentPath=paths.removeFirst();Set<String> seenPageItems=new HashSet<>();Set<String> pageFingerprints=new HashSet<>();for(int page=1;;page++){awaitIndexResume();if(generation!=indexGeneration.get())throw new InterruptedException("索引任务已被新一代索引取代");if(indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted())throw new InterruptedException();Models.Folder listing;BooleanSupplier cancelled=()->indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted();trace.folder=firstNonEmpty(parentPath,folder.title);trace.page=page;trace.stage=page==1?IndexEvent.STAGE_PROBE:IndexEvent.STAGE_LIST;try(NetworkGovernor.Lease ignored=foreground?NETWORK_GOVERNOR.acquireForeground(cancelled):NETWORK_GOVERNOR.acquireBackground(cancelled)){IndexPageSource seam=indexPageSource;listing=seam==null?browsePage(folder.url,folder.password,true,page,NO_DEADLINE):seam.list(folder.url,folder.password,page);}if(generation!=indexGeneration.get()||indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted())throw new InterruptedException();List<Models.Item> pageIndex=new ArrayList<>(listing.items.size());for(Models.Item raw:listing.items){String key=firstNonEmpty(raw.url,raw.shareUrl);if(!key.isEmpty()&&!seenPageItems.add(key))continue;Models.Item item=copyItem(raw);inherit(item,folder);item.source=source.title;item.sourceId=sourceIdentity;String itemPath=parentPath.isEmpty()?item.title:parentPath+"/"+item.title;if(item.description==null||item.description.isEmpty())item.description=itemPath;pageIndex.add(item);pendingIndex.add(item);if(recursiveFolders&&item.folder&&enqueueFolder(folders,seenFolders,item,folder))paths.add(itemPath);}itemsDone+=pageIndex.size();pagesDone++;if(generation!=indexGeneration.get()||indexCancelled.get()||closed.get()||Thread.currentThread().isInterrupted())throw new InterruptedException();trace.stage=IndexEvent.STAGE_FLUSH;recordSearchResultsInMemory(pageIndex,retentionMillis);if(pendingIndex.size()>=flushItems)flushIndexBatch(pendingIndex,retentionMillis);boolean stalled=listing.hasMore&&(pageIndex.isEmpty()||!pageFingerprints.add(pageFingerprint(pageIndex)));IndexEvent.Page pageEvent=new IndexEvent.Page(sourceIdentity,source.title,parentPath,page,pageIndex.size(),itemsDone,page==1,!listing.hasMore,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startedNanos));indexCursor=new IndexCursor(pageEvent);if(progress!=null)progress.onPage(pageEvent);if(stalled&&stallFolder==null){stallFolder=trace.folder;stallPage=page;}if(!listing.hasMore||stalled)break;}}if(stallFolder!=null){trace.folder=stallFolder;trace.page=stallPage;trace.stage=IndexEvent.STAGE_LIST;IndexEvent.Failure stall=new IndexEvent.Failure(sourceIdentity,source.title,stallFolder,IndexEvent.STAGE_LIST,stallPage,0,"页面停滞：未取得新进展，索引未完整","stalled",true,System.currentTimeMillis());indexFailureStore().record(stall);if(progress!=null&&generation==indexGeneration.get()&&!indexCancelled.get()&&!closed.get()){progress.onFailure(stall);progress.onSource(new IndexEvent.Source(sourceIdentity,source.title,false,false,pagesDone,itemsDone,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startedNanos)));}return false;}}
-    finally{if(!pendingIndex.isEmpty()&&generation==indexGeneration.get()&&!indexCancelled.get()&&!closed.get()&&!Thread.currentThread().isInterrupted())flushIndexBatch(pendingIndex,retentionMillis);}
-    indexFailureStore().removeSource(sourceIdentity);
+    String sourceIdentity=sourceId(source);
+    ArrayDeque<FolderSeed> folders=new ArrayDeque<>();
+    Set<String> seenFolders=new HashSet<>();
+    Models.Item rootItem=new Models.Item();
+    rootItem.title=source.title;rootItem.url=rootItem.shareUrl=source.url;rootItem.password=source.password;rootItem.folder=true;rootItem.source=source.title;rootItem.sourceId=sourceIdentity;
+    FolderSeed root=new FolderSeed(rootItem,"",true);
+    folders.addLast(root);seenFolders.add(searchFolderKey(rootItem.url));
+    int flushItems=searchIndexFlushItems();
+    List<Models.Item> pendingIndex=new ArrayList<>(flushItems);
+    long startedNanos=System.nanoTime();
+    int pagesDone=0,itemsDone=0;
+    boolean failed=false,rootFailed=false;
+    ExecutorCompletionService<IndexFolderScan> completed=new ExecutorCompletionService<>(SOURCE_UA_POOL);
+    List<Future<IndexFolderScan>> futures=new ArrayList<>();
+    int running=0;
+    try{
+      while(!folders.isEmpty()||running>0){
+        int limit=Math.max(1,adaptiveSearchHttpWorkers(Math.max(1,folders.size()+running)));
+        while(!folders.isEmpty()&&running<limit){
+          FolderSeed seed=folders.removeFirst();
+          futures.add(completed.submit(()->scanIndexFolder(seed,generation,foreground)));
+          running++;
+        }
+        if(running==0)break;
+        IndexFolderScan scan;
+        try{
+          scan=completed.take().get();
+        }catch(InterruptedException interrupted){
+          Thread.currentThread().interrupt();throw interrupted;
+        }catch(ExecutionException error){
+          Throwable cause=error.getCause();
+          if(cause instanceof InterruptedException)throw(InterruptedException)cause;
+          scan=new IndexFolderScan(folders.peekFirst());
+          scan.error=cause instanceof Exception?(Exception)cause:new IOException(cause);
+        }
+        running--;
+        if(scan.error!=null){
+          if(scan.error instanceof InterruptedException){Thread.currentThread().interrupt();throw(InterruptedException)scan.error;}
+          recordIndexFailure(sourceIdentity,source.title,scan.seed,scan.error,scan.errorPage,scan.errorStage,progress);
+          failed=true;
+          if(scan.seed!=null&&scan.seed.root)rootFailed=true;
+          if(scan.error instanceof UserVerificationRequiredException){rootFailed=true;break;}
+          continue;
+        }
+        for(IndexFolderPage page:scan.pages){
+          List<Models.Item> pageIndex=new ArrayList<>(page.items.size());
+          for(Models.Item raw:page.items){
+            Models.Item item=copyItem(raw);
+            item.source=source.title;item.sourceId=sourceIdentity;
+            String itemPath=scan.seed.path.isEmpty()?item.title:scan.seed.path+"/"+item.title;
+            if(item.description==null||item.description.isEmpty())item.description=itemPath;
+            pageIndex.add(item);pendingIndex.add(item);
+            if(recursiveFolders&&item.folder)enqueueIndexFolder(folders,seenFolders,item,scan.seed.item,itemPath);
+          }
+          itemsDone+=pageIndex.size();pagesDone++;
+          recordSearchResultsInMemory(pageIndex,retentionMillis);
+          if(pendingIndex.size()>=flushItems)flushIndexBatch(pendingIndex,retentionMillis);
+          IndexEvent.Page pageEvent=new IndexEvent.Page(sourceIdentity,source.title,scan.seed.path,page.page,pageIndex.size(),itemsDone,page.firstPage,!page.hasMore,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startedNanos));
+          indexCursor=new IndexCursor(pageEvent);
+          if(progress!=null)progress.onPage(pageEvent);
+        }
+        if(!scan.extraItems.isEmpty()){
+          List<Models.Item> extra=new ArrayList<>(scan.extraItems.size());
+          for(Models.Item raw:scan.extraItems){
+            Models.Item item=copyItem(raw);
+            item.source=source.title;item.sourceId=sourceIdentity;
+            String itemPath=scan.seed.path.isEmpty()?item.title:scan.seed.path+"/"+item.title;
+            if(item.description==null||item.description.isEmpty())item.description=itemPath;
+            extra.add(item);pendingIndex.add(item);
+            if(recursiveFolders&&item.folder)enqueueIndexFolder(folders,seenFolders,item,scan.seed.item,itemPath);
+          }
+          itemsDone+=extra.size();
+          recordSearchResultsInMemory(extra,retentionMillis);
+          if(pendingIndex.size()>=flushItems)flushIndexBatch(pendingIndex,retentionMillis);
+        }
+      }
+    }finally{
+      for(Future<?> future:futures)if(!future.isDone())future.cancel(true);
+      if(!pendingIndex.isEmpty()&&generation==indexGeneration.get()&&!indexCancelled.get()&&!closed.get()&&!Thread.currentThread().isInterrupted())flushIndexBatch(pendingIndex,retentionMillis);
+    }
+    if(rootFailed){
+      if(progress!=null&&generation==indexGeneration.get()&&!indexCancelled.get()&&!closed.get())progress.onSource(new IndexEvent.Source(sourceIdentity,source.title,false,false,pagesDone,itemsDone,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startedNanos)));
+      return false;
+    }
+    if(!failed)indexFailureStore().removeSource(sourceIdentity);
     if(progress!=null&&generation==indexGeneration.get()&&!indexCancelled.get()&&!closed.get())progress.onSource(new IndexEvent.Source(sourceIdentity,source.title,true,false,pagesDone,itemsDone,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startedNanos)));
     return true;
   }
@@ -2417,16 +2986,37 @@ final class LanzouCore extends LanzouNetworkEngine {
     if(progress!=null)progress.onProgress(0,files.size(),"");
     if(folders.isEmpty())return new ArrayList<>(files.values());
     ExecutorCompletionService<FolderExpansionResult> completedTasks=new ExecutorCompletionService<>(SOURCE_UA_POOL);List<Future<FolderExpansionResult>> futures=new ArrayList<>();int running=0;
-    try{while(!folders.isEmpty()||running>0){int limit=Math.max(1,adaptiveSourceWorkers(0,Math.max(1,folders.size()+running)));while(!folders.isEmpty()&&running<limit){Models.Item folder=folders.removeFirst();futures.add(completedTasks.submit(()->expandFolderForCollection(folder)));running++;}
+    try{while(!folders.isEmpty()||running>0){int limit=Math.max(1,adaptiveSearchHttpWorkers(Math.max(1,folders.size()+running)));while(!folders.isEmpty()&&running<limit){Models.Item folder=folders.removeFirst();futures.add(completedTasks.submit(()->expandFolderForCollection(folder)));running++;}
         Future<FolderExpansionResult> future=completedTasks.take();running--;FolderExpansionResult expanded;try{expanded=future.get();}catch(ExecutionException error){Throwable cause=error.getCause();if(cause instanceof Exception)throw(Exception)cause;throw new IOException(cause==null?"文件夹解析失败":cause.toString(),cause);}
         completed++;for(Models.Item file:expanded.files)addFile(files,file);for(Models.Item folder:expanded.folders)enqueueFolder(folders,queued,folder,expanded.folder);if(progress!=null)progress.onProgress(completed,files.size(),expanded.folder==null?"":expanded.folder.title);}
     }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw interrupted;}finally{for(Future<?> future:futures)if(!future.isDone())future.cancel(true);}
     return new ArrayList<>(files.values());
   }
   private FolderExpansionResult expandFolderForCollection(Models.Item folder)throws Exception{
-    FolderExpansionResult result=new FolderExpansionResult(folder);int firstApiFolderCount=0;
-    for(int page=1;page<=100;page++){Models.Folder listing=browsePage(folder.url,folder.password,true,page,NO_DEADLINE,true);if(page==1)firstApiFolderCount=listing.apiFolderCount;for(Models.Item item:listing.items){inherit(item,folder);if(item.folder)result.folders.add(item);else result.files.add(item);}if(!listing.hasMore)break;if(page==100)throw new IOException("目录文件超过100页仍未完全展开");}
-    if(firstApiFolderCount>=PAGE_SIZE){DirectLink session=browseSession(folder.url,folder.password,NO_DEADLINE,false);SourceProfile profile=sourceProfile(folder.url);for(int page=2;page<=100;page++){int[] count={0};List<Models.Item> batch=apiFolders(session,NO_DEADLINE,page,true,count,profile);for(Models.Item item:batch){inherit(item,folder);result.folders.add(item);}if(count[0]<PAGE_SIZE)break;if(page==100)throw new IOException("目录子文件夹列表超过100页仍未完全展开");}}
+    FolderExpansionResult result=new FolderExpansionResult(folder);
+    int firstApiFolderCount=0;
+    for(int page=1;page<=100;page++){
+      Models.Folder listing=readCollectionPage(folder,page,NO_DEADLINE);
+      if(page==1)firstApiFolderCount=listing.apiFolderCount;
+      for(Models.Item item:listing.items){
+        inherit(item,folder);
+        if(item.folder)result.folders.add(item);
+        else result.files.add(item);
+      }
+      if(!listing.hasMore)break;
+      if(page==100)throw new IOException("目录文件超过100页仍未完全展开");
+    }
+    if(firstApiFolderCount>=PAGE_SIZE){
+      DirectLink session=openCollectionSession(folder,NO_DEADLINE);
+      SourceProfile profile=sourceProfile(folder.url);
+      for(int page=2;page<=100;page++){
+        int[] count={0};
+        List<Models.Item> batch=readCollectionApiPage(session,NO_DEADLINE,page,count,profile);
+        for(Models.Item item:batch){inherit(item,folder);result.folders.add(item);}
+        if(count[0]<PAGE_SIZE)break;
+        if(page==100)throw new IOException("目录子文件夹列表超过100页仍未完全展开");
+      }
+    }
     return result;
   }
 
@@ -2505,6 +3095,13 @@ final class LanzouCore extends LanzouNetworkEngine {
         routeCandidatesForUa(url,currentUaScope(),profile,ua),null);
   }
 
+  private PageResult browsePageUaSingleRoute(String url,String pwd,boolean refresh,int page,long deadline,boolean strictFolders,SourceProfile profile,byte ua)throws Exception{
+    List<RouteCandidate> routes=routeCandidatesForUa(url,currentUaScope(),profile,ua);
+    if(routes.isEmpty())throw new IOException("没有可用的蓝奏线路");
+    return selectPage(url,pwd,refresh,page,deadline,strictFolders,profile,
+        Collections.singletonList(routes.get(0)),null);
+  }
+
   private PageResult selectPage(String url,String pwd,boolean refresh,int page,long deadline,
       boolean strictFolders,SourceProfile profile,List<RouteCandidate> routes,RouteCandidate learned)throws Exception{
     int scope=currentUaScope();
@@ -2515,7 +3112,7 @@ final class LanzouCore extends LanzouNetworkEngine {
     PageResult result=outcome.value;
     if(result.unauthorized)throw new DirectPasswordException("分享密码授权失效");
     if(!result.usable&&!result.definitiveEmpty)throw new IOException("未收到有效的目录列表");
-    profile.observeRoute(scope,result.routeOrigin,result.ua);
+    profile.observeRoute(currentUaScope(),result.routeOrigin,result.ua);
     if(directoryCachingEnabled)writeDirectoryCache(folderCache(url,pwd,page),toJson(result.folder).toString());
     return result;
   }
@@ -2542,13 +3139,13 @@ final class LanzouCore extends LanzouNetworkEngine {
     Map<String,String> form=new LinkedHashMap<>(session.form);form.put("pg",String.valueOf(page));
     JSONObject data=page==1&&session.pendingListing!=null?session.pendingListing:postListing(session,form,deadline,page,profile);
     if(page==1&&session.pendingListing!=null){session.pendingListing=null;session.authorized=true;}
-    JSONArray array=data.optJSONArray("text");int valid=0,state=data.optInt("zt",-1);String stateInfo=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));if(state==2&&!pwd.isEmpty()&&!session.passwordUnlocked&&DIRECT_PASSWORD_INFO.matcher(stateInfo).find()){session=unlockPasswordSession(session,pwd,deadline,profile,ua);out=copyFolder(session.metadata);out.page=page;out.url=url;out.password=pwd;out.folderId=session.target.folderId;form=new LinkedHashMap<>(session.form);form.put("pg",String.valueOf(page));data=session.pendingListing!=null?session.pendingListing:postListing(session,form,deadline,page,profile);if(session.pendingListing!=null){session.pendingListing=null;session.authorized=true;}array=data.optJSONArray("text");state=data.optInt("zt",-1);stateInfo=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));}if(state==1&&array==null&&items.isEmpty())throw new RecoverableBrowseException("列表缺少文件数组");
+    JSONArray array=data.optJSONArray("text");int valid=0,state=data.optInt("zt",-1);String stateInfo=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));if(state==2&&!pwd.isEmpty()&&!session.passwordUnlocked&&DIRECT_PASSWORD_INFO.matcher(stateInfo).find()){session=unlockPasswordSession(session,pwd,deadline,profile,ua);out=copyFolder(session.metadata);out.page=page;out.url=url;out.password=pwd;out.folderId=session.target.folderId;form=new LinkedHashMap<>(session.form);form.put("pg",String.valueOf(page));data=session.pendingListing!=null?session.pendingListing:postListing(session,form,deadline,page,profile);if(session.pendingListing!=null){session.pendingListing=null;session.authorized=true;}array=data.optJSONArray("text");state=data.optInt("zt",-1);stateInfo=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));}/* zt=1 without text is a valid empty directory on Lanzou; never turn it into a parse failure. */if(state==1&&array==null)array=new JSONArray();
         if(state==2){if(!items.isEmpty()){out.items.addAll(items.values());out.hasMore=false;return new PageResult(out,true,false,false,session);}boolean definitiveEmpty=directoryEmptyResponse(data,stateInfo);if(definitiveEmpty){out.hasMore=false;return new PageResult(out,false,false,true,session);}return new PageResult(out,false,DIRECT_PASSWORD_INFO.matcher(stateInfo).find(),false,session);}if(state==1){session.authorized=true;}if(state==1&&array!=null)for(int i=0;i<array.length();i++){
       JSONObject value=array.optJSONObject(i);if(value==null)continue;Models.Item item=item(value,origin(session.target.rootUrl),out.title,pwd);if(item.url.isEmpty()||item.url.endsWith("/-1"))continue;valid++;items.put(item.url,item);
     }
     out.items.addAll(items.values());out.hasMore=state==1&&array!=null&&array.length()>=PAGE_SIZE&&valid>0;
     out.nextPageReadyAt=out.hasMore?pageReadyAt(pageRateKey(session,session.endpoint)):0L;
-    boolean usable=state==1&&valid>0||!out.items.isEmpty(),definitiveEmpty=state==1&&out.items.isEmpty()&&array!=null&&array.length()==0;return new PageResult(out,usable,false,definitiveEmpty,session);
+    boolean usable=state==1&&valid>0||!out.items.isEmpty(),definitiveEmpty=state==1&&out.items.isEmpty()&&array.length()==0;return new PageResult(out,usable,false,definitiveEmpty,session);
   }
   private DirectLink browseSession(String url,String password,long deadline,boolean force)throws Exception{
     int scope=currentUaScope();SourceProfile profile=sourceProfile(url);
@@ -2568,7 +3165,7 @@ final class LanzouCore extends LanzouNetworkEngine {
     JSONObject data=postPasswordUnlock(session,endpoint,form,deadline,profile,ua);int state=data.optInt("zt",-1);JSONArray listing=data.optJSONArray("text");String message=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));
     /* The real answer to a correct password is the first listing page itself (zt=1 with text), not a
        redirect. Treating that as a failure is what turned a valid kdml into "密码错误". */
-    if(state==1&&listing!=null){
+    if(state==1){
       session.passwordUnlocked=true;session.authorized=true;session.pendingListing=data;session.form.put("pwd",pwd);
       if(session.metadata!=null)session.metadata.password=pwd;
       return session;
@@ -2684,8 +3281,8 @@ final class LanzouCore extends LanzouNetworkEngine {
     byte[] out=new byte[values.size()];int i=0;for(Byte value:values)out[i++]=value;return out;
   }
   /**
-   * Listing attempts deliberately mix three Chrome/138 Android models with a desktop fallback.
-   * Desktop Chrome can receive a short non-directory shell, so it must stay behind the mobile slots.
+   * Listing attempts mix three modern Android Chrome models with a desktop fallback. Desktop Chrome
+   * can receive a short non-directory shell, so it must stay behind the mobile slots.
    */
   private static byte[] listingUaCandidates(int scope,byte learned){
     LinkedHashSet<Byte> values=new LinkedHashSet<>();
@@ -2709,11 +3306,12 @@ final class LanzouCore extends LanzouNetworkEngine {
     byte[] uas=requestedUa==UA_UNKNOWN?listingUaCandidates(scope,profile==null?UA_UNKNOWN:profile.learnedUa(scope)):new byte[]{requestedUa};
     if(uas.length==0)uas=new byte[]{UA_MOBILE_CHROME};
     List<String> origins=new ArrayList<>(searchAwareRouteOrigins(referenceUrl,scope,profile==null?"":profile.learnedOrigin(scope)));
+    String referenceSite="";try{DirectLink target=parseFolderTarget(referenceUrl);referenceSite=lanzouSiteCookieKey(new URL(target.rootUrl).getHost());}catch(Exception ignored){}
     /* A host that only serves part of the UA families must not be drawn at random: rank the hosts by
-       the UA that is about to be used and keep the drawing order for equally ranked hosts. */
+       the original site, then the UA that is about to be used, and keep the drawing order for ties. */
     java.util.Collections.shuffle(origins,ThreadLocalRandom.current());
-    byte primary=uas[0];
-    origins.sort(java.util.Comparator.comparingInt((String origin)->LanzouRouteCatalog.presetRank(origin,primary)));
+    byte primary=uas[0];final String originalSite=referenceSite;
+    origins.sort(java.util.Comparator.comparingInt((String origin)->routeSitePriority(origin,originalSite)).thenComparingInt(origin->LanzouRouteCatalog.presetRank(origin,primary)));
     Set<String> takenSites=new HashSet<>();
     for(RouteCandidate route:out.values()){String site=LanzouRoutePlanner.site(route.origin);if(!site.isEmpty())takenSites.add(site);}
     boolean verified=!userVerificationCookie(referenceUrl).isEmpty()||WafVerificationGate.recentlyVerified(referenceUrl);
@@ -2884,7 +3482,7 @@ final class LanzouCore extends LanzouNetworkEngine {
     session.routeOrigin=origin(refreshed.url);
     session.createdAt=System.currentTimeMillis();
     populateListingRequest(session,session.target==null?"":session.target.rootUrl,session.metadata==null?"":session.metadata.password,hiddenDirectoryFileId(refreshed.html));
-    if(PROBE_EXACT_USER_AGENT.get()==null)profile.observeRoute(currentUaScope(),session.routeOrigin,session.ua);
+    if(PROBE_EXACT_USER_AGENT.get()==null)profile.rememberRoute(currentUaScope(),session.routeOrigin,session.ua);
     if(session.endpoint.isEmpty())throw new IOException("目录刷新后未找到接口");
   }
 
@@ -3104,7 +3702,7 @@ final class LanzouCore extends LanzouNetworkEngine {
       if(!state.folder.password.isEmpty()&&!session.passwordUnlocked){session=unlockPasswordSession(session,state.folder.password,deadline,profile,session.ua);state.directorySession=session;form=new LinkedHashMap<>(session.form);form.put("pg",String.valueOf(state.page));data=session.pendingListing!=null?session.pendingListing:postListing(session,form,deadline,state.page,profile);if(session.pendingListing!=null){session.pendingListing=null;session.authorized=true;}code=data.optInt("zt",-1);info=firstNonEmpty(data.optString("info"),data.optString("msg"),data.optString("inf"));}
       if(code==2)throw new DirectPasswordException(info);
     }
-    JSONArray array=data.optJSONArray("text");int valid=0;if(code==1&&(array==null||state.page>1&&array.length()==0))throw new IOException("目录分页返回空内容");if(code==1){session.authorized=true;if(array!=null)for(int i=0;i<array.length();i++){JSONObject value=array.optJSONObject(i);if(value==null)continue;Models.Item item=item(value,origin(session.target.rootUrl),out.title,state.folder.password);if(item.url.isEmpty()||item.url.endsWith("/-1"))continue;valid++;items.put(item.url,item);}}
+    JSONArray array=data.optJSONArray("text");int valid=0;if(code==1&&array==null)array=new JSONArray();if(code==1){session.authorized=true;if(array!=null)for(int i=0;i<array.length();i++){JSONObject value=array.optJSONObject(i);if(value==null)continue;Models.Item item=item(value,origin(session.target.rootUrl),out.title,state.folder.password);if(item.url.isEmpty()||item.url.endsWith("/-1"))continue;valid++;items.put(item.url,item);}}
         out.items.addAll(items.values());out.hasMore=code==1&&array!=null&&array.length()>=PAGE_SIZE&&valid>0;out.nextPageReadyAt=out.hasMore?pageReadyAt(pageRateKey(session,session.endpoint)):0L;if(!out.items.isEmpty()&&directoryCachingEnabled&&ASYNC_PAGE_CANCEL.get()==null)writeDirectoryCache(folderCache(state.folder.url,state.folder.password,state.page),toJson(out).toString());if(!out.items.isEmpty()){String fingerprint=pageFingerprint(out.items);if(state.page>1&&!state.pageFingerprints.add(fingerprint)){out.items.clear();out.hasMore=false;}else if(state.page==1)state.pageFingerprints.add(fingerprint);}return out;
   }
 

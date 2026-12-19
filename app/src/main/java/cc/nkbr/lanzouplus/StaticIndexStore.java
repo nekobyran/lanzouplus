@@ -104,8 +104,8 @@ final class StaticIndexStore {
         inflate(temp,payload);
       }
       long rawBytes=payload.length();
-      Parsed parsed=parseFile(payload);
-      if(parsed.items.isEmpty())throw new IOException("索引条目为空");
+      Parsed parsed=parseFile(payload,null);
+      if(parsed.entryCount<=0)throw new IOException("索引条目为空");
       String id=newId();
       File target=fileFor(id);
       if(!payload.renameTo(target)){
@@ -124,7 +124,7 @@ final class StaticIndexStore {
         if(title.toLowerCase().endsWith(".lzindex"))title=title.substring(0,title.length()-8);
       }
       if(title.isEmpty())title="静态索引";
-      StaticIndexInfo info=new StaticIndexInfo(id,title,parsed.builtAt,parsed.items.size(),parsed.sourceCount,target.getAbsolutePath(),displayBytes,rawBytes,parsed.coveredSources);
+      StaticIndexInfo info=new StaticIndexInfo(id,title,parsed.builtAt,parsed.entryCount,parsed.sourceCount,target.getAbsolutePath(),displayBytes,rawBytes,parsed.coveredSources);
       List<StaticIndexInfo> values=candidates();
       values.add(info);
       saveCandidates(values);
@@ -210,8 +210,14 @@ final class StaticIndexStore {
 
   /** Entries of one index file; tolerates the wrapper object, {"entries":[...]} and a plain array. */
   static List<Models.Item> readEntries(File file)throws IOException{
+    List<Models.Item> items=new ArrayList<>();
+    readEntries(file,items::add);
+    return items;
+  }
+  /** Streams entries into a consumer so callers do not hold a second full Java object list. */
+  static void readEntries(File file,java.util.function.Consumer<Models.Item> consumer)throws IOException{
     try{
-      return parseFile(file).items;
+      parseFile(file,consumer);
     }catch(JSONException error){
       throw new IOException(error.getMessage()==null?"索引格式错误":error.getMessage(),error);
     }
@@ -220,16 +226,31 @@ final class StaticIndexStore {
   private static final class Parsed{
     final String title;
     final long builtAt;
-    final int sourceCount,coveredSources;
-    final List<Models.Item> items;
-    Parsed(String title,long builtAt,int sourceCount,int coveredSources,List<Models.Item> items){this.title=title;this.builtAt=builtAt;this.sourceCount=sourceCount;this.coveredSources=coveredSources;this.items=items;}
+    final int sourceCount,coveredSources,entryCount;
+    Parsed(String title,long builtAt,int sourceCount,int coveredSources,int entryCount){this.title=title;this.builtAt=builtAt;this.sourceCount=sourceCount;this.coveredSources=coveredSources;this.entryCount=entryCount;}
+  }
+  private static final class EntryAccumulator{
+    final java.util.function.Consumer<Models.Item> sink;
+    final Set<String> sources=new HashSet<>();
+    int entries,invalid;
+    EntryAccumulator(java.util.function.Consumer<Models.Item> sink){this.sink=sink;}
+    void accept(String raw){
+      try{
+        Models.Item item=LanzouCore.indexJsonToItem(new JSONObject(raw));
+        entries++;
+        String source=item.source==null?"":item.source.trim();
+        if(source.isEmpty()&&item.sourceId!=null)source=item.sourceId.trim();
+        if(!source.isEmpty())sources.add(source);
+        if(sink!=null)sink.accept(item);
+      }catch(JSONException ignored){invalid++;}
+    }
   }
 
   /**
    * Streams the file: only the small metadata header is buffered, entries are parsed one object
    * at a time, so a 40 MB full-source index never becomes one giant String/JSONArray.
    */
-  private static Parsed parseFile(File file)throws IOException,JSONException{
+  private static Parsed parseFile(File file,java.util.function.Consumer<Models.Item> sink)throws IOException,JSONException{
     BufferedReader reader=new BufferedReader(new InputStreamReader(new FileInputStream(file),StandardCharsets.UTF_8),65536);
     StringBuilder header=new StringBuilder(4096);
     boolean pureArray=false;
@@ -239,13 +260,13 @@ final class StaticIndexStore {
       if(first=='[')pureArray=true;
       else if(first=='{')header.append('{');
       else throw new JSONException("索引格式错误");
-      List<Models.Item> items=new ArrayList<>();
+      EntryAccumulator accumulator=new EntryAccumulator(sink);
       if(pureArray){
-        readEntriesArray(reader,items);
+        readEntriesArray(reader,accumulator);
       }else{
-        readTopLevelMembers(reader,header,items);
+        readTopLevelMembers(reader,header,accumulator);
       }
-      if(!pureArray&&!items.isEmpty()){
+      if(!pureArray&&accumulator.entries>0){
         int marker=lastEntryKeyMarker(header);
         if(marker>=0)header.setLength(marker);
       }
@@ -274,9 +295,9 @@ final class StaticIndexStore {
           }
         }catch(JSONException ignored){}
       }
-      int sources=declaredSources>0?declaredSources:countSources(items);
-      int covered=declaredCovered>=0?declaredCovered:countSources(items);
-      return new Parsed(title,builtAt,sources,Math.min(covered,sources>0?sources:covered),items);
+      int sources=declaredSources>0?declaredSources:accumulator.sources.size();
+      int covered=declaredCovered>=0?declaredCovered:accumulator.sources.size();
+      return new Parsed(title,builtAt,sources,Math.min(covered,sources>0?sources:covered),accumulator.entries);
     }finally{
       try{reader.close();}catch(IOException ignored){}
     }
@@ -300,7 +321,7 @@ final class StaticIndexStore {
   }
 
   /** Copies every top-level member into {@code header} until the entries array starts. */
-  private static void readTopLevelMembers(BufferedReader reader,StringBuilder header,List<Models.Item> items)throws IOException,JSONException{
+  private static void readTopLevelMembers(BufferedReader reader,StringBuilder header,EntryAccumulator entries)throws IOException,JSONException{
     boolean inString=false,escape=false,expectKey=false;
     int stringStart=-1;
     int depth=1;
@@ -316,7 +337,7 @@ final class StaticIndexStore {
           String token=header.substring(stringStart+1,header.length()-1);
           if(expectKey&&isEntryKey(token)&&nextNonSpaceIsArray(reader)){
             header.setLength(stringStart-1);
-            readEntriesArray(reader,items);
+            readEntriesArray(reader,entries);
             return;
           }
         }
@@ -350,7 +371,7 @@ final class StaticIndexStore {
   }
 
   /** Streams balanced objects out of the entries array; the opening '[' is already consumed. */
-  private static void readEntriesArray(BufferedReader reader,List<Models.Item> items)throws IOException{
+  private static void readEntriesArray(BufferedReader reader,EntryAccumulator entries)throws IOException{
     boolean inString=false,escape=false;
     int objectDepth=0;
     StringBuilder current=null;
@@ -380,7 +401,7 @@ final class StaticIndexStore {
         if(objectDepth<=0){
           objectDepth=0;
           if(current!=null){
-            try{items.add(LanzouCore.indexJsonToItem(new JSONObject(current.toString())));}catch(JSONException ignored){}
+            entries.accept(current.toString());
             current=null;
           }
         }
@@ -389,17 +410,6 @@ final class StaticIndexStore {
       if(objectDepth==0&&ch==']')return;
       if(objectDepth>0&&current!=null)current.append(ch);
     }
-  }
-
-  private static int countSources(List<Models.Item> items){
-    Set<String> values=new HashSet<>();
-    for(Models.Item item:items){
-      if(item==null)continue;
-      String source=item.source==null?"":item.source.trim();
-      if(source.isEmpty()&&item.sourceId!=null)source=item.sourceId.trim();
-      if(!source.isEmpty())values.add(source);
-    }
-    return values.size();
   }
 
   private String newId(){

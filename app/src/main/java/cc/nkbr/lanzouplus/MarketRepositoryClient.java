@@ -386,10 +386,8 @@ final class MarketRepositoryClient {
     File file=cacheFile(value.githubUrl);if(!directory.isDirectory()&&!directory.mkdirs())throw new IOException("无法创建仓库缓存目录");
     File temp=new File(directory,file.getName()+".tmp");
     try(FileOutputStream output=new FileOutputStream(temp)){output.write(value.json().toString().getBytes(StandardCharsets.UTF_8));}
-    if(!temp.renameTo(file)){
-      try{java.nio.file.Files.move(temp.toPath(),file.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);}
-      catch(Exception error){throw new IOException("无法写入仓库缓存",error);}
-    }
+    if(!temp.renameTo(file)&&(file.exists()&&!file.delete()||!temp.renameTo(file)))
+      throw new IOException("无法保存仓库缓存");
     memory.put(file.getName(),value);modified.put(file.getName(),file.lastModified());
   }
 

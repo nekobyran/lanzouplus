@@ -25,6 +25,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import org.apache.commons.compress.archivers.sevenz.SevenZFile;
+import org.apache.commons.compress.archivers.sevenz.SevenZFileOptions;
 import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile;
 import org.apache.commons.compress.archivers.sevenz.SevenZMethod;
 import org.apache.commons.compress.archivers.sevenz.SevenZMethodConfiguration;
@@ -2435,8 +2436,8 @@ final class OrdinaryCloudClient {
   private static void rebuildSevenZip(File source,File target)throws IOException{
     int memoryKiB=(int)Math.min(Integer.MAX_VALUE,Runtime.getRuntime().maxMemory()/2048L);
     try(RandomAccessFile input=new RandomAccessFile(source,"r");
-        SevenZFile seven=SevenZFile.builder().setSeekableByteChannel(input.getChannel())
-            .setMaxMemoryLimitKiB(memoryKiB).get();
+        SevenZFile seven=new SevenZFile(input.getChannel(),
+            SevenZFileOptions.builder().withMaxMemoryLimitInKb(memoryKiB).build());
         RandomAccessFile targetFile=new RandomAccessFile(target,"rw");
         SevenZOutputFile output=new SevenZOutputFile(targetFile.getChannel().truncate(0))){
       output.setContentMethods(Collections.singletonList(

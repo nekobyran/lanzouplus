@@ -495,9 +495,8 @@ final class MarketCatalogView {
         owner.runOnUiThread(()->{
           button.setEnabled(true);button.setText(label);
           if(status!=null)status.setText("索引已安装 · "+saved.entryCount+" 条");
-          owner.sourceDataRevision++;owner.renderStaticIndexCandidates();
-          String name=saved.name.isEmpty()?info.name:saved.name;
-          owner.showNotice("已安装索引："+name+" · "+saved.entryCount+" 条",false);
+          owner.sourceDataRevision++;
+          owner.afterStaticIndexChanged("已安装",saved);
         });
       }catch(Exception error){
         owner.runOnUiThread(()->{

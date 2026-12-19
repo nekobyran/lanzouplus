@@ -45,6 +45,8 @@ final class LanzouCore extends LanzouNetworkEngine {
   /** Upper bound of (origin, UA) pairs probed in one failover round. */
   private static final int MAX_BASE_ORIGIN_CANDIDATES=22;
   private static final long NETWORK_WORKER_STACK_BYTES=262144L;
+  private static final int SEARCH_CONCURRENCY_CEILING=256;
+  private static final int SEARCH_ORIGIN_CONCURRENCY_BASE=24,SEARCH_ORIGIN_CONCURRENCY_MIN=10;
 
   private static final long EXECUTOR_KEEP_ALIVE_SECONDS=30L;
   static final long SESSION_TTL_MS=5*60*1000L;
@@ -393,6 +395,7 @@ final class LanzouCore extends LanzouNetworkEngine {
   static int browserRenderActive;
 
   static final java.util.concurrent.atomic.AtomicInteger ROUTE_PRESSURE=new java.util.concurrent.atomic.AtomicInteger();
+  private static final ConcurrentHashMap<String,java.util.concurrent.atomic.AtomicInteger> SEARCH_ORIGIN_INFLIGHT=new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<String,Models.Source> SOURCE_OVERRIDES=new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<String,Models.SourceMember> COMPOSITE_MEMBER_CACHE=new ConcurrentHashMap<>();
   private static final java.util.concurrent.atomic.AtomicInteger SOURCE_UA_THREAD_SEQUENCE=new java.util.concurrent.atomic.AtomicInteger();
@@ -436,8 +439,11 @@ final class LanzouCore extends LanzouNetworkEngine {
   private final StaticIndexStore staticIndexStore;
   private volatile DirectorySearchIndex staticIndexSnapshot;
   private volatile String staticIndexSnapshotId="";
+  private volatile String staticIndexFailedId="",staticIndexErrorMessage="";
   private volatile boolean staticIndexOn;
   private volatile String staticIndexSelectedId="";
+  private final Object staticIndexMonitor=new Object();
+  private final java.util.concurrent.atomic.AtomicLong staticIndexReloadGeneration=new java.util.concurrent.atomic.AtomicLong();
   private final java.util.concurrent.atomic.AtomicBoolean staticIndexReloadQueued=new java.util.concurrent.atomic.AtomicBoolean();
   /** Frozen index walk scope; {@code null} keeps the historical all-official-source behaviour. */
   private volatile List<Models.Source> directoryIndexScope;
@@ -463,7 +469,7 @@ final class LanzouCore extends LanzouNetworkEngine {
   static final class DirectCookieQuotaException extends DirectRetryException{DirectCookieQuotaException(){super("蓝奏当前会话下载额度已用完",30000L,true);}}
   static final class DirectPasswordException extends IOException{DirectPasswordException(){super("需要访问密码");}DirectPasswordException(String message){super(message==null||message.trim().isEmpty()?"需要访问密码":message.trim());}}
   /** Immutable index row: the item is an owned copy, so its folded match texts are computed once and reused by every query. */
-  private static final class CachedDirectoryEntry{final Models.Item item;final String sourceId,path,folded,foldedTitle,foldedDescription,foldedPath,foldedSource,matchKey;final int depth,page;final long expiresAt;CachedDirectoryEntry(Models.Item item,String sourceId,int depth,int page,String path){this(item,sourceId,depth,page,path,Long.MAX_VALUE);}CachedDirectoryEntry(Models.Item item,String sourceId,int depth,int page,String path,long expiresAt){this.item=item;this.sourceId=sourceId;this.depth=depth;this.page=page;this.path=path==null?"":path;this.folded=foldDirectorySearch(item.title+"\n"+this.path);this.foldedTitle=foldDirectorySearch(item.title);this.foldedDescription=foldDirectorySearch(item.description);this.foldedPath=foldDirectorySearch(this.path);this.foldedSource=foldDirectorySearch(item.source);this.matchKey=indexedMatchKey(item);this.expiresAt=expiresAt<=0?Long.MAX_VALUE:expiresAt;}}
+  private static final class CachedDirectoryEntry{final Models.Item item;final String sourceId,path,foldedTitle,foldedDescription,foldedPath,foldedSource,matchKey;final int depth,page;final long expiresAt;CachedDirectoryEntry(Models.Item item,String sourceId,int depth,int page,String path){this(item,sourceId,depth,page,path,Long.MAX_VALUE);}CachedDirectoryEntry(Models.Item item,String sourceId,int depth,int page,String path,long expiresAt){this.item=item;this.sourceId=sourceId;this.depth=depth;this.page=page;this.path=path==null?"":path;this.foldedTitle=foldDirectorySearch(item.title);this.foldedDescription=foldDirectorySearch(item.description);this.foldedPath=foldDirectorySearch(this.path);this.foldedSource=foldDirectorySearch(item.source);this.matchKey=indexedMatchKey(item);this.expiresAt=expiresAt<=0?Long.MAX_VALUE:expiresAt;}}
   private static final class DirectorySearchIndex{
     final long revision;final List<CachedDirectoryEntry> entries;
     private volatile IndexScanMemo lastScan;
@@ -750,11 +756,11 @@ final class LanzouCore extends LanzouNetworkEngine {
       if(interrupted)throw new InterruptedException();synchronized(resultLock){return new ArrayList<>(out);}
     }
         private boolean stopped(SourceSearchState state){return cancelled||closed.get()||!state.active||isSearchCancelled(progress);}
-        private int activeLimitLocked(){int requested=options.concurrency>0?Math.min(options.concurrency,64):0;return requested>0?Math.max(1,Math.min(total,requested)):Math.max(1,Math.min(total,adaptiveSearchHttpWorkers(Math.max(1,total))));}
-        private int httpLimitLocked(){int requested=options.concurrency>0?Math.min(options.concurrency,64):0;return requested>0?requested:adaptiveSearchHttpWorkers(Math.max(1,activeLimitLocked()+matchedCompositeLeafCount));}
+        private int activeLimitLocked(){return searchActiveLimit(options.concurrency,total);}
+        private int httpLimitLocked(){return searchHttpLimit(options.concurrency,Math.max(1,activeLimitLocked()+matchedCompositeLeafCount));}
         private int activeCeilingLocked(){return Math.max(1,Math.min(total,activeLimitLocked()));}
         private int readyLimitLocked(){return Math.max(1,Math.min(activeLimitLocked(),httpLimitLocked()));}
-                private long directoryProbeTimeoutMillis(){if(options.untilLastPage||total<1000)return SOURCE_PROBE_TIMEOUT_MS;int http=Math.max(1,httpLimitLocked());return Math.max(380L,Math.min(950L,260L+http*6L));}
+                private long directoryProbeTimeoutMillis(){if(options.untilLastPage||total<1000)return SOURCE_PROBE_TIMEOUT_MS;int http=Math.max(1,httpLimitLocked());return Math.max(1200L,Math.min(2800L,700L+http*8L));}
                                                                 private void refillActiveLocked(){if(paused)return;String current="";boolean changed=false;int activeCeiling=activeCeilingLocked(),readyLimit=readyLimitLocked(),runnable=runningHttp+apiReady.size()+directoryReady.size();while(!cancelled&&active<activeCeiling&&runnable<readyLimit&&!waitingGroups.isEmpty()){String key=waitingGroups.removeFirst();if(activeGroups.contains(key)||remaining.getOrDefault(key,0)<=0)continue;List<SourceSearchState> members=groups.get(key);if(members==null||members.isEmpty())continue;activeGroups.add(key);active++;changed=true;current=members.get(0).source.title;for(SourceSearchState state:members){if(state.terminal)continue;state.active=true;emitLocalLocked(state);if(state.folder==null&&!state.dirDone)startNextFolderLocked(state);queueApiLocked(state);queueDirectoryLocked(state);finishSourceLocked(state,false);}scheduleRotationLocked(key);runnable=runningHttp+apiReady.size()+directoryReady.size();}if(changed)publishActivityLocked(current);}
     private void emitLocalLocked(SourceSearchState state){if(state.localEmitted)return;state.localEmitted=true;List<Models.Item> batch=new ArrayList<>();synchronized(state.merged){for(Models.Item item:state.local){item.source=state.displaySource;if(matches(item,state.foldedNeedle,options.matchingLevel())){Models.Item previous=state.merged.putIfAbsent(item.url,item);if(previous==null)batch.add(item);else mergeLiveItemMetadata(previous,item);}}}publishBatch(state,batch);}
         private void startNextFolderLocked(SourceSearchState state){if(state.folder!=null||state.dirDone)return;if(state.folders.isEmpty()){state.dirDone=true;publishWorkProgressLocked(state);finishSourceLocked(state,false);return;}state.folder=state.folders.removeFirst();state.directorySession=null;state.directoryProfile=sourceProfile(state.folder.url);SourceProfile profile=state.directoryProfile;state.directoryUa=firstCapableUaCandidate(UA_SCOPE_DIRECTORY_SEARCH,profile.directoryUa,profile.directorySeen,profile.directoryAvailable);state.directoryUaTried.clear();state.directoryUaTried.add(state.directoryUa);state.page=1;state.folderApiPage=0;state.firstApiFolderCount=0;state.rateLimitedRetries=0;state.replayed=false;state.wafRetried=false;state.pageFingerprints.clear();state.dirReady=true;}
@@ -765,7 +771,9 @@ final class LanzouCore extends LanzouNetworkEngine {
     private final class SearchHttpTask extends FutureTask<Void>{final SearchNetworkJob job;final java.util.concurrent.atomic.AtomicBoolean started,accounted=new java.util.concurrent.atomic.AtomicBoolean();SearchHttpTask(SearchNetworkJob job){this(job,new java.util.concurrent.atomic.AtomicBoolean());}private SearchHttpTask(SearchNetworkJob job,java.util.concurrent.atomic.AtomicBoolean started){super(()->{started.set(true);executeNetwork(job);return null;});this.job=job;this.started=started;}void rejectLocked(){accounted.set(true);cancel(false);}@Override protected void done(){synchronized(SearchCoordinator.this){httpFutures.remove(this);if(!started.get()&&accounted.compareAndSet(false,true))abandonNetworkLocked(job);SearchCoordinator.this.notifyAll();}}}
     private void abandonNetworkLocked(SearchNetworkJob job){runningHttp--;if(cancelled)return;if(job.api){job.state.apiInFlight=false;queueApiLocked(job.state);}else{job.state.dirInFlight=false;job.state.dirReady=true;queueDirectoryLocked(job.state);}refillActiveLocked();}
     private void executeNetwork(SearchNetworkJob job){
-      try(NetworkGovernor.Lease ignored=NETWORK_GOVERNOR.acquireForeground(()->stopped(job.state),options.concurrency)){
+      int requestedLimit;
+      synchronized(this){requestedLimit=httpLimitLocked();}
+      try(NetworkGovernor.Lease ignored=NETWORK_GOVERNOR.acquireForeground(()->stopped(job.state),requestedLimit)){
         if(stopped(job.state))return;SEARCH_CONNECTIONS.set(this);try{if(job.api)executeApi(job.state);else executeDirectory(job.state);}finally{SEARCH_CONNECTIONS.remove();}
       }catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
       finally{synchronized(this){runningHttp--;pumpNetworkLocked();refillActiveLocked();pumpNetworkLocked();notifyAll();}}
@@ -1773,19 +1781,29 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static int templateInitial(byte ua,byte template,byte peerTemplate){if(template==TEMPLATE_CLASSIC)return uaIsDesktop(ua)?CLASSIC_DESKTOP_INITIAL_PAGE_INTERVAL_MS:CLASSIC_ANDROID_INITIAL_PAGE_INTERVAL_MS;if(template==TEMPLATE_MINIMAL){if(uaIsDesktop(ua))return MINIMAL_DESKTOP_INITIAL_PAGE_INTERVAL_MS;return peerTemplate==TEMPLATE_MINIMAL?MINIMAL_ANDROID_INITIAL_PAGE_INTERVAL_MS:CLASSIC_REFLOW_ANDROID_INITIAL_PAGE_INTERVAL_MS;}return UNKNOWN_INITIAL_PAGE_INTERVAL_MS;}
   private static int templateNext(byte ua,byte template,byte peerTemplate){if(template==TEMPLATE_CLASSIC)return uaIsDesktop(ua)?CLASSIC_DESKTOP_NEXT_PAGE_INTERVAL_MS:CLASSIC_ANDROID_NEXT_PAGE_INTERVAL_MS;if(template==TEMPLATE_MINIMAL){if(uaIsDesktop(ua))return MINIMAL_DESKTOP_NEXT_PAGE_INTERVAL_MS;return peerTemplate==TEMPLATE_MINIMAL?MINIMAL_ANDROID_NEXT_PAGE_INTERVAL_MS:CLASSIC_REFLOW_ANDROID_NEXT_PAGE_INTERVAL_MS;}return UNKNOWN_NEXT_PAGE_INTERVAL_MS;}  /** Automatic request width follows CPU, heap headroom and route pressure. */
                                                                                                 static int adaptiveNetworkWorkers(int taskCount){if(taskCount<=1)return Math.max(1,taskCount);Runtime runtime=Runtime.getRuntime();int processors=Math.max(1,runtime.availableProcessors());long maxMiB=Math.max(1L,runtime.maxMemory()/(1024L*1024L)),usedMiB=Math.max(0L,(runtime.totalMemory()-runtime.freeMemory())/(1024L*1024L));long headroomMiB=Math.max(32L,maxMiB-usedMiB),usableMiB=Math.max(64L,Math.min(maxMiB,headroomMiB+maxMiB/4L));long requestsPerCore=Math.max(8L,usableMiB/8L);double pressureFactor=1d/Math.sqrt(1d+Math.max(0,ROUTE_PRESSURE.get()));long capacity=Math.max(1L,(long)(long)Math.floor(2d*processors*requestsPerCore*pressureFactor));/* More than this only multiplies WAF challenges without raising throughput. */capacity=Math.min(capacity,64L);return(int)Math.max(1L,Math.min((long)taskCount,Math.min((long)Integer.MAX_VALUE,capacity)));}
-  /** Full-source search talks to one site family; keep it well below the global transfer budget. */
+  /** Device-sized global home for high-width search; per-origin gates protect each mirror. */
+  static int maxSearchConcurrency(){
+    Runtime runtime=Runtime.getRuntime();
+    long maxMiB=Math.max(64L,runtime.maxMemory()/(1024L*1024L));
+    long heapCapacity=Math.max(64L,Math.min(SEARCH_CONCURRENCY_CEILING,maxMiB*2L/3L));
+    return(int)Math.max(1L,heapCapacity);
+  }
+  /** Search may use the full device/heap budget, shrinking immediately under upstream pressure. */
   static int adaptiveSearchHttpWorkers(int taskCount){
     if(taskCount<=0)return 0;
-    Runtime runtime=Runtime.getRuntime();
-    int processors=Math.max(1,runtime.availableProcessors());
-    long maxMiB=Math.max(1L,runtime.maxMemory()/(1024L*1024L)),usedMiB=Math.max(0L,(runtime.totalMemory()-runtime.freeMemory())/(1024L*1024L)),availableMiB=Math.max(24L,maxMiB-usedMiB);
-    int cpu=Math.max(4,Math.min(24,processors*3));
-    int memory=Math.max(3,(int)(availableMiB/16L));
-    int sameSite=Math.max(4,Math.min(12,processors*2));
-    int limit=Math.max(2,Math.min(cpu,Math.min(memory,sameSite)));
+    int limit=maxSearchConcurrency();
     double pressureFactor=1d/Math.sqrt(1d+Math.max(0,ROUTE_PRESSURE.get()));
     int adjusted=Math.max(1,(int)Math.floor(limit*pressureFactor));
     return Math.max(1,Math.min(taskCount,adjusted));
+  }
+  static int searchActiveLimit(int requested,int total){
+    if(total<=0)return 1;
+    int capacity=adaptiveSearchHttpWorkers(Integer.MAX_VALUE),limit=requested>0?Math.min(requested,capacity):Math.min(total,capacity);
+    return Math.max(1,Math.min(total,limit));
+  }
+  static int searchHttpLimit(int requested,int taskCount){
+    int capacity=adaptiveSearchHttpWorkers(Integer.MAX_VALUE);
+    return requested>0?Math.max(1,Math.min(requested,capacity)):adaptiveSearchHttpWorkers(Math.max(1,taskCount));
   }
   /** Batch folder walks stay below the normal search burst and shrink immediately under pressure. */
   private static int adaptiveFolderWalkWorkers(int taskCount){
@@ -1848,6 +1866,47 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static void decayRoutePressure(){long now=System.currentTimeMillis(),last=ROUTE_PRESSURE_AT.getAndSet(now);if(last<=0L)return;long elapsed=now-last;if(elapsed<250L)return;int steps=(int)Math.min(64L,elapsed/250L);if(steps>0)ROUTE_PRESSURE.updateAndGet(value->Math.max(0,value-steps));}
     static void observeRouteFailure(Exception error){if(!routePressureError(error))return;decayRoutePressure();int processors=Math.max(1,Runtime.getRuntime().availableProcessors()),pressureBudget=Math.max(1,(int)Math.ceil(Math.sqrt((double)processors)));ROUTE_PRESSURE.updateAndGet(value->Math.min(pressureBudget,value+1));}
   static void observeRouteSuccess(){decayRoutePressure();ROUTE_PRESSURE.updateAndGet(value->Math.max(0,value-1));}
+  static int searchOriginConcurrencyLimit(){
+    return Math.max(SEARCH_ORIGIN_CONCURRENCY_MIN,SEARCH_ORIGIN_CONCURRENCY_BASE-Math.max(0,ROUTE_PRESSURE.get())*4);
+  }
+  /** Snapshots live per-origin load before sorting so a changing counter cannot break comparator symmetry. */
+  static void sortSearchRoutesByLoad(List<RouteCandidate> attempts,java.util.function.ToIntFunction<RouteCandidate> load){
+    if(attempts==null||attempts.size()<2)return;
+    java.util.Map<String,Integer> inflightAtStart=new java.util.HashMap<>();
+    for(RouteCandidate pending:attempts)inflightAtStart.putIfAbsent(pending.key(),load.applyAsInt(pending));
+    attempts.sort(java.util.Comparator.comparingInt(route->inflightAtStart.getOrDefault(route.key(),0)));
+  }
+  private static int searchOriginInFlight(String rawOrigin){
+    String key=normalizedOrigin(rawOrigin);
+    java.util.concurrent.atomic.AtomicInteger count=key.isEmpty()?null:SEARCH_ORIGIN_INFLIGHT.get(key);
+    return count==null?0:count.get();
+  }
+  /** Non-blocking per-origin admission for search jobs; busy routes move on to another mirror. */
+  static SearchOriginLease acquireSearchOriginRequest(String rawUrl)throws IOException,InterruptedException{
+    ConnectionTracker tracker=SEARCH_CONNECTIONS.get();
+    if(tracker==null)return null;
+    if(tracker.isCancelled()||Thread.currentThread().isInterrupted())throw new InterruptedException();
+    String key=normalizedOrigin(rawUrl);
+    if(key.isEmpty())return null;
+    java.util.concurrent.atomic.AtomicInteger count=SEARCH_ORIGIN_INFLIGHT.computeIfAbsent(key,ignored->new java.util.concurrent.atomic.AtomicInteger());
+    int limit=searchOriginConcurrencyLimit();
+    for(int spin=0;spin<6;spin++){
+      int current=count.get();
+      if(current>=limit)throw new RecoverableBrowseException("当前线路并发已满，切换其他线路");
+      if(count.compareAndSet(current,current+1))return new SearchOriginLease(key);
+    }
+    throw new RecoverableBrowseException("当前线路并发已满，切换其他线路");
+  }
+  static final class SearchOriginLease implements AutoCloseable{
+    private final String origin;private boolean closed;
+    SearchOriginLease(String origin){this.origin=origin;}
+    @Override public void close(){
+      if(closed)return;
+      closed=true;
+      java.util.concurrent.atomic.AtomicInteger count=SEARCH_ORIGIN_INFLIGHT.get(origin);
+      if(count!=null)count.updateAndGet(value->Math.max(0,value-1));
+    }
+  }
     static final ConcurrentHashMap<String,Long> CHALLENGED_ORIGINS=new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String,Long> CHALLENGED_SITES=new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer,SharedRouteHint> SHARED_ROUTE_HINTS=new ConcurrentHashMap<>();
@@ -2347,6 +2406,26 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   void deleteStaticIndex(String id){staticIndexStore.delete(id);reloadStaticIndex();}
 
+  List<Models.Item> cachedStaticIndexMatches(String query,boolean fuzzy)throws IOException{
+    LinkedHashMap<String,Models.Item> matches=new LinkedHashMap<>();
+    DirectorySearchIndex statics=staticIndexForSearch();
+    String failure=staticIndexLoadError();
+    if(statics==null&&!failure.isEmpty())throw new IOException(failure);
+    if(statics!=null)mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,null,statics,fuzzy,true,Collections.emptySet()));
+    return new ArrayList<>(matches.values());
+  }
+
+  String staticIndexLoadError(){
+    String message=staticIndexErrorMessage;
+    String failedId=staticIndexFailedId;
+    return staticIndexOn&&!message.isEmpty()&&failedId.equals(staticIndexSelectedId)?message:"";
+  }
+
+  boolean staticIndexSnapshotReady(){
+    DirectorySearchIndex snapshot=staticIndexSnapshot;
+    return staticIndexOn&&snapshot!=null&&!staticIndexSelectedId.isEmpty()&&staticIndexSelectedId.equals(staticIndexSnapshotId);
+  }
+
   /** Installs an index baked into assets (falls back to assets/index/&lt;name&gt;). */
   StaticIndexInfo installBundledStaticIndex(String assetName){return staticIndexStore.installBundled(assetName);}
 
@@ -2484,45 +2563,95 @@ final class LanzouCore extends LanzouNetworkEngine {
     return out;
   }
 
-  /** Background load of the selected file; repeated calls while a load is queued are coalesced. */
+  /** Background load of the selected file; selection changes during a load are replayed, never dropped. */
   void reloadStaticIndex(){
-    String id=staticIndexStore.selectedId();
+    String id=staticIndexStore.selectedId();id=id==null?"":id;
     boolean enabled=staticIndexStore.enabled();
-    staticIndexOn=enabled;staticIndexSelectedId=id;
-    if(!enabled||id.isEmpty()){
-      staticIndexSnapshot=null;staticIndexSnapshotId="";
-      return;
+    staticIndexReloadGeneration.incrementAndGet();
+    synchronized(staticIndexMonitor){
+      staticIndexOn=enabled;staticIndexSelectedId=id;
+      if(!enabled||id.isEmpty()){
+        staticIndexSnapshot=null;staticIndexSnapshotId="";staticIndexFailedId="";staticIndexErrorMessage="";
+        staticIndexMonitor.notifyAll();
+        return;
+      }
+      DirectorySearchIndex current=staticIndexSnapshot;
+      if(current!=null&&id.equals(staticIndexSnapshotId)){
+        staticIndexFailedId="";staticIndexErrorMessage="";
+        staticIndexMonitor.notifyAll();
+        return;
+      }
+      if(!id.equals(staticIndexFailedId))staticIndexErrorMessage="";
     }
-    DirectorySearchIndex current=staticIndexSnapshot;
-    if(current!=null&&id.equals(staticIndexSnapshotId))return;
-    if(!staticIndexReloadQueued.compareAndSet(false,true))return;
-    try{
-      backgroundPool.execute(()->{
-        DirectorySearchIndex loaded=null;
-        try{loaded=loadStaticIndexSnapshot(staticIndexStore.fileFor(id));}catch(Exception ignored){}
-        finally{
-          try{
-            if(id.equals(staticIndexStore.selectedId())&&staticIndexStore.enabled()){
-              staticIndexSnapshot=loaded;staticIndexSnapshotId=loaded==null?"":id;staticIndexOn=true;staticIndexSelectedId=id;
-            }
-          }finally{staticIndexReloadQueued.set(false);}
-        }
-      });
-    }catch(RejectedExecutionException ignored){staticIndexReloadQueued.set(false);}
+    scheduleStaticIndexReload();
   }
 
-  private DirectorySearchIndex loadStaticIndexSnapshot(File file){
-    if(file==null||!file.isFile())return null;
-    List<Models.Item> items;
-    try{items=StaticIndexStore.readEntries(file);}catch(Exception error){return null;}
-    LinkedHashMap<String,CachedDirectoryEntry> values=new LinkedHashMap<>();
-    for(Models.Item raw:items){
-      if(raw==null)continue;
-      String key=firstNonEmpty(raw.url,raw.shareUrl);
-      if(key.isEmpty())continue;
-      Models.Item item=copyItem(raw);
-      values.putIfAbsent(key,new CachedDirectoryEntry(item,firstNonEmpty(item.sourceId,item.source),0,0,firstNonEmpty(item.description,item.title)));
+  private void scheduleStaticIndexReload(){
+    if(!staticIndexReloadQueued.compareAndSet(false,true))return;
+    try{backgroundPool.execute(this::runStaticIndexReload);}
+    catch(RejectedExecutionException ignored){staticIndexReloadQueued.set(false);}
+  }
+
+  private void runStaticIndexReload(){
+    try{
+      for(;;){
+        long generation=staticIndexReloadGeneration.get();
+        String wanted=staticIndexStore.selectedId();wanted=wanted==null?"":wanted;
+        boolean wantedEnabled=staticIndexStore.enabled();
+        if(!wantedEnabled||wanted.isEmpty()){
+          synchronized(staticIndexMonitor){
+            staticIndexOn=wantedEnabled;staticIndexSelectedId=wanted;staticIndexSnapshot=null;staticIndexSnapshotId="";
+            staticIndexFailedId="";staticIndexErrorMessage="";staticIndexMonitor.notifyAll();
+          }
+          return;
+        }
+        DirectorySearchIndex loaded=null;String failure="";
+        try{
+          loaded=loadStaticIndexSnapshot(staticIndexStore.fileFor(wanted));
+          if(loaded==null)failure="索引文件不存在或内容为空";
+        }catch(Throwable error){
+          failure=staticIndexFailureText(error);
+        }
+        if(generation!=staticIndexReloadGeneration.get())continue;
+        synchronized(staticIndexMonitor){
+          if(generation!=staticIndexReloadGeneration.get())continue;
+          staticIndexOn=wantedEnabled;staticIndexSelectedId=wanted;
+          if(loaded!=null){
+            staticIndexSnapshot=loaded;staticIndexSnapshotId=wanted;staticIndexFailedId="";staticIndexErrorMessage="";
+          }else{
+            staticIndexSnapshot=null;staticIndexSnapshotId="";staticIndexFailedId=wanted;staticIndexErrorMessage=failure;
+          }
+          staticIndexMonitor.notifyAll();
+        }
+        return;
+      }
+    }finally{
+      staticIndexReloadQueued.set(false);
+      String latest=staticIndexStore.selectedId();latest=latest==null?"":latest;
+      boolean latestEnabled=staticIndexStore.enabled();
+      DirectorySearchIndex snapshot=staticIndexSnapshot;
+      boolean settled=!latestEnabled||latest.isEmpty()||(snapshot!=null&&latest.equals(staticIndexSnapshotId))||(!staticIndexErrorMessage.isEmpty()&&latest.equals(staticIndexFailedId));
+      synchronized(staticIndexMonitor){staticIndexMonitor.notifyAll();}
+      if(!settled)scheduleStaticIndexReload();
     }
+  }
+
+  private static String staticIndexFailureText(Throwable error){
+    if(error instanceof OutOfMemoryError)return "内存不足，无法载入静态索引";
+    String message=error==null||error.getMessage()==null?"":error.getMessage().trim();
+    return message.isEmpty()?"静态索引加载失败":message;
+  }
+
+  private DirectorySearchIndex loadStaticIndexSnapshot(File file)throws IOException{
+    if(file==null||!file.isFile())return null;
+    LinkedHashMap<String,CachedDirectoryEntry> values=new LinkedHashMap<>();
+    StaticIndexStore.readEntries(file,raw->{
+      if(raw==null)return;
+      String key=firstNonEmpty(raw.url,raw.shareUrl);
+      if(key.isEmpty())return;
+      values.putIfAbsent(key,new CachedDirectoryEntry(raw,firstNonEmpty(raw.sourceId,raw.source),0,0,firstNonEmpty(raw.description,raw.title)));
+    });
+    if(values.isEmpty())return null;
     return new DirectorySearchIndex(file.lastModified()+file.length(),Collections.unmodifiableList(new ArrayList<>(values.values())));
   }
 
@@ -2530,8 +2659,23 @@ final class LanzouCore extends LanzouNetworkEngine {
   private DirectorySearchIndex staticIndexForSearch(){
     if(!staticIndexOn)return null;
     String id=staticIndexSelectedId;
+    if(id.isEmpty())return null;
     DirectorySearchIndex snapshot=staticIndexSnapshot;
-    return snapshot!=null&&id.equals(staticIndexSnapshotId)?snapshot:null;
+    if(snapshot!=null&&id.equals(staticIndexSnapshotId))return snapshot;
+    if(!staticIndexErrorMessage.isEmpty()&&id.equals(staticIndexFailedId))return null;
+    long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(20L);
+    synchronized(staticIndexMonitor){
+      for(;;){
+        if(!staticIndexOn||!id.equals(staticIndexSelectedId))return null;
+        snapshot=staticIndexSnapshot;
+        if(snapshot!=null&&id.equals(staticIndexSnapshotId))return snapshot;
+        if(!staticIndexErrorMessage.isEmpty()&&id.equals(staticIndexFailedId))return null;
+        long remaining=deadline-System.nanoTime();
+        if(remaining<=0)return null;
+        try{staticIndexMonitor.wait(Math.min(100L,Math.max(1L,TimeUnit.NANOSECONDS.toMillis(remaining))));}
+        catch(InterruptedException interrupted){Thread.currentThread().interrupt();return null;}
+      }
+    }
   }
 
   private void mergeStaticIndexMatches(LinkedHashMap<String,Models.Item> matches,String query,boolean fuzzy,boolean indexHit,Set<String> delivered){
@@ -3195,7 +3339,7 @@ final class LanzouCore extends LanzouNetworkEngine {
     List<RouteCandidate> routes=scope==UA_SCOPE_FILE_LIST?listingAttemptRoutes(url,scope,profile,ua,4):routeCandidatesForUa(url,scope,profile,ua);
     if(routes.isEmpty())throw new IOException("没有可用的蓝奏线路");
     if(SEARCH_CONNECTIONS.get()!=null){
-                                    LinkedHashMap<String,RouteCandidate> orderedAttempts=new LinkedHashMap<>();for(RouteCandidate route:routes)orderedAttempts.putIfAbsent(route.key(),route);for(RouteCandidate route:routeCandidates(url,scope,profile))orderedAttempts.putIfAbsent(route.key(),route);List<RouteCandidate> attempts=new ArrayList<>(orderedAttempts.values());
+                                    LinkedHashMap<String,RouteCandidate> orderedAttempts=new LinkedHashMap<>();for(RouteCandidate route:routes)orderedAttempts.putIfAbsent(route.key(),route);for(RouteCandidate route:routeCandidates(url,scope,profile))orderedAttempts.putIfAbsent(route.key(),route);List<RouteCandidate> attempts=new ArrayList<>(orderedAttempts.values());sortSearchRoutesByLoad(attempts,route->searchOriginInFlight(route.origin));
       List<Exception> errors=new ArrayList<>();
       int attempted=0,challenges=0,cap=searchRouteAttemptCap(attempts.size()),challengeLimit=searchRouteChallengeLimit();
       for(RouteCandidate route:attempts){

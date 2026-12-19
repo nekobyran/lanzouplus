@@ -664,8 +664,9 @@ abstract class LanzouNetworkEngine {
     String current=url,referer="";
     for(int redirects=0;redirects<=8;redirects++){
       checkHttpCancelled();checkDeadline(deadline);
-      URI uri=new URI(current);HttpURLConnection c=openHttp(uri.toURL(),lenientTls);trackConnection(c,true);
+      URI uri=new URI(current);LanzouCore.SearchOriginLease originLease=LanzouCore.acquireSearchOriginRequest(current);HttpURLConnection c=null;
       try{
+        c=openHttp(uri.toURL(),lenientTls);trackConnection(c,true);
         c.setInstanceFollowRedirects(false);applyTimeouts(c,deadline);applyNavigationHeaders(c,userAgent);
         if(!referer.isEmpty()){c.setRequestProperty("Referer",referer);c.setRequestProperty("Sec-Fetch-Site",origin(referer).equals(origin(current))?"same-origin":"cross-site");}
         List<String> stored=jar.get(uri,Collections.emptyMap()).get("Cookie");
@@ -682,12 +683,12 @@ abstract class LanzouNetworkEngine {
         DirectLink page=new DirectLink();page.url=current;page.httpStatus=status;page.requestUserAgent=userAgent;page.createdAt=System.currentTimeMillis();
         stored=jar.get(uri,Collections.emptyMap()).get("Cookie");page.cookie=mergeCookieHeaders(stored==null?"":android.text.TextUtils.join("; ",stored),userVerificationCookie(current));
         page.html=body(c);checkHttpCancelled();String navigation=LanzouPageNavigation.redirect(page.html,current);if(!navigation.isEmpty()){requireLanzouPage(navigation);referer=current;current=navigation;continue;}return page;
-      }finally{trackConnection(c,false);}
+      }finally{if(c!=null)trackConnection(c,false);if(originLease!=null)originLease.close();}
     }
     throw new IOException("蓝奏重定向次数过多");
   }
   static String post(String url,Map<String,String> data,DirectLink page,long deadline)throws Exception{return post(url,data,page,deadline,ANDROID_UA);}
-                static{try{System.setProperty("http.keepAlive","true");System.setProperty("http.maxConnections",String.valueOf(Math.max(1,adaptiveNetworkWorkers(Integer.MAX_VALUE))));}catch(Throwable ignored){}}
+                static{try{System.setProperty("http.keepAlive","true");System.setProperty("http.maxConnections",String.valueOf(Math.max(1,Math.max(adaptiveNetworkWorkers(Integer.MAX_VALUE),adaptiveSearchHttpWorkers(Integer.MAX_VALUE)))));}catch(Throwable ignored){}}
     static String post(String url,Map<String,String> data,DirectLink page,long deadline,String userAgent)throws Exception{
     try{return post(url,data,page,deadline,userAgent,false);}
     catch(Exception error){
@@ -696,7 +697,7 @@ abstract class LanzouNetworkEngine {
       return post(url,data,page,deadline,userAgent,true);
     }
   }
-    static String post(String url,Map<String,String> data,DirectLink page,long deadline,String userAgent,boolean lenientTls)throws Exception{synchronized(page){String lastChallenge="";for(int round=0;round<3;round++){if(Thread.currentThread().isInterrupted())throw new InterruptedException();checkDeadline(deadline);HttpURLConnection c=openHttp(new URL(url),lenientTls);trackConnection(c,true);try{applyTimeouts(c,deadline);c.setInstanceFollowRedirects(false);c.setDoOutput(true);c.setRequestMethod("POST");applyAjaxHeaders(c,firstNonEmpty(page.requestUserAgent,userAgent));c.setRequestProperty("Referer",page.url);c.setRequestProperty("Origin",origin(page.url));if(!page.cookie.isEmpty())c.setRequestProperty("Cookie",page.cookie);c.setRequestProperty("X-Requested-With","XMLHttpRequest");c.setRequestProperty("Content-Type","application/x-www-form-urlencoded; charset=UTF-8");byte[] b=form(data).getBytes(StandardCharsets.UTF_8);c.setFixedLengthStreamingMode(b.length);try(OutputStream o=c.getOutputStream()){o.write(b);}int status=c.getResponseCode();page.cookie=captureCookies(page.cookie,c);String result=body(c),value=acwCookie(result);lastChallenge=result;if(!value.isEmpty()){page.cookie=mergeCookie(page.cookie,"acw_sc__v2",value);continue;}if(isWafChallengePage(result)){markChallengedOrigin(page.url);throw new UserVerificationRequiredException(page.url);}if(status==429||status==503)throw new PageRateLimitedException("HTTP "+status);if(status>=300)throw new IOException("目录接口 HTTP "+status);return result;}finally{trackConnection(c,false);}}IOException challenge=acwChallengeFailure(lastChallenge,page.url,url);if(challenge!=null){markChallengedOrigin(page.url);throw challenge;}throw new IOException("蓝奏 ACW 验证未完成");}}
+    static String post(String url,Map<String,String> data,DirectLink page,long deadline,String userAgent,boolean lenientTls)throws Exception{synchronized(page){String lastChallenge="";for(int round=0;round<3;round++){if(Thread.currentThread().isInterrupted())throw new InterruptedException();checkDeadline(deadline);LanzouCore.SearchOriginLease originLease=LanzouCore.acquireSearchOriginRequest(url);HttpURLConnection c=null;try{c=openHttp(new URL(url),lenientTls);trackConnection(c,true);applyTimeouts(c,deadline);c.setInstanceFollowRedirects(false);c.setDoOutput(true);c.setRequestMethod("POST");applyAjaxHeaders(c,firstNonEmpty(page.requestUserAgent,userAgent));c.setRequestProperty("Referer",page.url);c.setRequestProperty("Origin",origin(page.url));if(!page.cookie.isEmpty())c.setRequestProperty("Cookie",page.cookie);c.setRequestProperty("X-Requested-With","XMLHttpRequest");c.setRequestProperty("Content-Type","application/x-www-form-urlencoded; charset=UTF-8");byte[] b=form(data).getBytes(StandardCharsets.UTF_8);c.setFixedLengthStreamingMode(b.length);try(OutputStream o=c.getOutputStream()){o.write(b);}int status=c.getResponseCode();page.cookie=captureCookies(page.cookie,c);String result=body(c),value=acwCookie(result);lastChallenge=result;if(!value.isEmpty()){page.cookie=mergeCookie(page.cookie,"acw_sc__v2",value);continue;}if(isWafChallengePage(result)){markChallengedOrigin(page.url);throw new UserVerificationRequiredException(page.url);}if(status==429||status==503)throw new PageRateLimitedException("HTTP "+status);if(status>=300)throw new IOException("目录接口 HTTP "+status);return result;}finally{if(c!=null)trackConnection(c,false);if(originLease!=null)originLease.close();}}IOException challenge=acwChallengeFailure(lastChallenge,page.url,url);if(challenge!=null){markChallengedOrigin(page.url);throw challenge;}throw new IOException("蓝奏 ACW 验证未完成");}}
   static void trackConnection(HttpURLConnection connection,boolean open){ConnectionTracker tracker=SEARCH_CONNECTIONS.get();if(tracker!=null){if(open)tracker.opened(connection);else tracker.closed(connection);}}
   static void checkHttpCancelled()throws InterruptedException{ConnectionTracker tracker=SEARCH_CONNECTIONS.get();if(Thread.currentThread().isInterrupted()||tracker!=null&&tracker.isCancelled())throw new InterruptedException();}
   static String captureCookies(String existing,HttpURLConnection connection){LinkedHashMap<String,String> values=cookieValues(existing);mergeSetCookies(values,connection.getHeaderFields());return cookieHeader(values);}

@@ -999,8 +999,13 @@ public class MainActivity extends Activity {
   static final int[] SEARCH_CONCURRENCY_VALUES={1,2,5,10,20,50,100,150,200,250,300,500,1000,0};
   static int searchConcurrencyIndex(int value){if(value<=0)return SEARCH_CONCURRENCY_VALUES.length-1;int best=0;for(int i=1;i<SEARCH_CONCURRENCY_VALUES.length-1;i++)if(Math.abs(SEARCH_CONCURRENCY_VALUES[i]-value)<Math.abs(SEARCH_CONCURRENCY_VALUES[best]-value))best=i;return best;}
   Models.SearchOptions searchOptions(int total){int requested=sessionSearchConcurrency;long switchDelay=requested<=0||requested>=Math.max(1,total)?0L:sessionSearchBatchSeconds*1000L;return new Models.SearchOptions(requested,switchDelay,true,sessionSearchMaxPages).withRecursiveFolders(sessionSearchRecursiveAllSources).withModeMask(sessionSearchModeMask).withFuzzyMatching(fuzzyDirectoryEnabled()).withFuzzyLevel(sessionSearchFuzzyLevel);}
-  String concurrencyText(int value,int total){return value<=0?"搜索并发：自适应（共 "+total+" 源）":"搜索并发："+value+"（共 "+total+" 源）";}
-  String concurrencyDescription(int value,int total){return concurrencyText(value,total)+(value<=0?"；按设备状态自动调整":"；手动设置的搜索请求并发上限");}
+  String concurrencyText(int value,int total){
+    int ceiling=LanzouCore.maxSearchConcurrency();
+    if(value<=0)return "搜索并发：自适应（最高 "+ceiling+" 路，共 "+total+" 源）";
+    int effective=Math.min(value,ceiling);
+    return effective<value?"搜索并发："+value+"（设备上限 "+effective+" 路，共 "+total+" 源）":"搜索并发："+value+"（共 "+total+" 源）";
+  }
+  String concurrencyDescription(int value,int total){return concurrencyText(value,total)+(value<=0?"；按内存与线路压力自动调整":"；实际不超过设备安全上限");}
   static int validSearchViewRate(int value){switch(value){case 0:case 50:case 100:case 200:case 500:case 1000:case 2000:return value;default:return 100;}}
   static int normalizeSourceListDisplayCount(int count){return count<=0?0:Math.max(SOURCE_LIST_MIN_DISPLAY,Math.min(96,count));}
     String searchViewRateText(int value){return "搜索视图创建速度："+(value==0?"自动适配":value+" 项/秒");}
@@ -1181,7 +1186,7 @@ public class MainActivity extends Activity {
   }
   /** Every level stays on the adaptive window; the policy only scales how hard it grows and how long it waits. */
   int searchPolicyAppendFactor(){return sessionSearchPolicy<=0?2:sessionSearchPolicy==1?3:sessionSearchPolicy==2?4:5;}
-  void applySearchPolicy(int policy){sessionSearchPolicy=Math.max(0,Math.min(3,policy));int adaptive=Math.max(8,LanzouCore.adaptiveNetworkWorkers(Integer.MAX_VALUE));if(sessionSearchPolicy==0){sessionSearchConcurrency=Math.min(16,Math.max(4,adaptive/8));sessionSearchAppendCount=32;sessionSearchAppendSeconds=3;}else if(sessionSearchPolicy==1){sessionSearchConcurrency=Math.min(48,Math.max(8,adaptive/4));sessionSearchAppendCount=64;sessionSearchAppendSeconds=2;}else if(sessionSearchPolicy==2){sessionSearchConcurrency=Math.min(120,Math.max(16,adaptive/2));sessionSearchAppendCount=128;sessionSearchAppendSeconds=1;}else{sessionSearchConcurrency=0;sessionSearchAppendCount=0;sessionSearchAppendSeconds=0;}persistSearchSettings();showNotice("搜索档位已设为 "+SEARCH_POLICY_NAMES[sessionSearchPolicy]+"（并发 "+(sessionSearchConcurrency<=0?"自适应最高":sessionSearchConcurrency+" 路")+"）",false);}
+  void applySearchPolicy(int policy){sessionSearchPolicy=Math.max(0,Math.min(3,policy));int adaptive=Math.max(8,LanzouCore.maxSearchConcurrency());if(sessionSearchPolicy==0){sessionSearchConcurrency=Math.min(16,Math.max(4,adaptive/8));sessionSearchAppendCount=32;sessionSearchAppendSeconds=3;}else if(sessionSearchPolicy==1){sessionSearchConcurrency=Math.min(48,Math.max(8,adaptive/4));sessionSearchAppendCount=64;sessionSearchAppendSeconds=2;}else if(sessionSearchPolicy==2){sessionSearchConcurrency=Math.min(120,Math.max(16,adaptive/2));sessionSearchAppendCount=128;sessionSearchAppendSeconds=1;}else{sessionSearchConcurrency=0;sessionSearchAppendCount=0;sessionSearchAppendSeconds=0;}persistSearchSettings();showNotice("搜索档位已设为 "+SEARCH_POLICY_NAMES[sessionSearchPolicy]+"（并发 "+(sessionSearchConcurrency<=0?"自适应最高 "+LanzouCore.maxSearchConcurrency()+" 路":sessionSearchConcurrency+" 路")+"）",false);}
   LinearLayout buildIndexSliderSettings(){
     int[] retention={1,6,12,24,72,168,720,0};
     LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);
@@ -1265,6 +1270,7 @@ public class MainActivity extends Activity {
   void openDeveloperSettings(){try{startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));}catch(Exception error){showNotice("无法打开开发者选项",true);}}
   /* ---------- 静态索引：设置页开关 + 候选列表 + 搜索框开关 ---------- */
   private boolean staticIndexApplied;
+  private int staticIndexRefreshGeneration;
   void ensureStaticIndexApplied(){if(staticIndexApplied||core==null)return;staticIndexApplied=true;applyStaticIndexSettings();}
 
   List<StaticIndexInfo> staticIndexCandidates(){
@@ -1310,7 +1316,7 @@ public class MainActivity extends Activity {
       core.selectStaticIndex(sessionStaticIndexId);
     }
     core.setStaticIndexEnabled(enabled);
-    persistSearchSettings();syncStaticIndexUi();renderStaticIndexCandidates();
+    persistSearchSettings();syncStaticIndexUi();renderStaticIndexCandidates();refreshStaticIndexLoadState(enabled?60:0);
   }
 
   void selectStaticIndexCandidate(String id){
@@ -1321,7 +1327,7 @@ public class MainActivity extends Activity {
     sessionStaticIndexId=id;
     core.selectStaticIndex(id);
     if(sessionStaticIndexEnabled)core.setStaticIndexEnabled(true);
-    persistSearchSettings();syncStaticIndexUi();renderStaticIndexCandidates();
+    persistSearchSettings();syncStaticIndexUi();renderStaticIndexCandidates();refreshStaticIndexLoadState(sessionStaticIndexEnabled?60:0);
   }
 
   void confirmDeleteStaticIndex(StaticIndexInfo info){
@@ -1340,7 +1346,7 @@ public class MainActivity extends Activity {
     if(id.equals(sessionStaticIndexId))sessionStaticIndexId="";
     if(staticIndexCandidates().isEmpty())sessionStaticIndexEnabled=false;
     staticIndexApplied=false;ensureStaticIndexApplied();
-    persistSearchSettings();syncStaticIndexUi();renderStaticIndexCandidates();
+    persistSearchSettings();syncStaticIndexUi();renderStaticIndexCandidates();refreshStaticIndexLoadState(sessionStaticIndexEnabled?60:0);
     showNotice("已删除静态索引",false);
   }
 
@@ -1371,12 +1377,14 @@ public class MainActivity extends Activity {
     showNotice("正在导入静态索引…",false);
     io.execute(()->{
       String failure="";
+      StaticIndexInfo imported=null;
       try(InputStream input=getContentResolver().openInputStream(uri)){
         if(input==null)throw new IOException("无法读取索引文件");
-        core.importStaticIndex(input,label);
+        imported=core.importStaticIndex(input,label);
       }catch(Exception error){failure=friendlyError(error);}
       final String error=failure;
-      runOnUiThread(()->{if(!error.isEmpty()){showNotice("导入失败："+error,true);return;}afterStaticIndexChanged("已导入");});
+      final StaticIndexInfo info=imported;
+      runOnUiThread(()->{if(!error.isEmpty()){showNotice("导入失败："+error,true);return;}afterStaticIndexChanged("已导入",info);});
     });
   }
 
@@ -1385,23 +1393,28 @@ public class MainActivity extends Activity {
     showNotice("正在安装 全源索引…",false);
     io.execute(()->{
       String failure="";
+      StaticIndexInfo installed=null;
       try{
         try{
-          core.installBundledStaticIndex("index/full-source.lzindex.json");
+          installed=core.installBundledStaticIndex("index/full-source.lzindex.json");
         }catch(Exception missing){
           String direct="https://github.com/nekobyran/lanzouplus/releases/download/v2.1.5/full-source.lzindex.json.gz";
+          String[] mirrorPrefixes={"https://gh-proxy.com/","https://ghproxy.net/","https://ghfast.top/","https://gh.llkk.cc/"};
+          java.util.List<String> urls=new java.util.ArrayList<>();
+          if(UpdateClient.preferMirrorForLocale()){for(String prefix:mirrorPrefixes)urls.add(prefix+direct);urls.add(direct);}
+          else{urls.add(direct);for(String prefix:mirrorPrefixes)urls.add(prefix+direct);}
           Exception last=missing;
-          for(String url:new String[]{direct,"https://gh-proxy.com/"+direct}){
+          for(String url:urls){
             java.net.HttpURLConnection c=null;
             try{
               c=(java.net.HttpURLConnection)new java.net.URL(url).openConnection();
-              c.setConnectTimeout(12000);
+              c.setConnectTimeout(10000);
               c.setReadTimeout(120000);
               c.setInstanceFollowRedirects(true);
               c.setRequestProperty("User-Agent","LanzouPlus/"+BuildConfig.VERSION_NAME);
               int code=c.getResponseCode();
               if(code>=400)throw new java.io.IOException("HTTP "+code);
-              try(java.io.InputStream in=c.getInputStream()){core.importStaticIndex(in,"全源索引");}
+              try(java.io.InputStream in=c.getInputStream()){installed=core.importStaticIndex(in,"全源索引");}
               last=null;
               break;
             }catch(Exception error){last=error;}finally{if(c!=null)c.disconnect();}
@@ -1410,18 +1423,24 @@ public class MainActivity extends Activity {
         }
       }catch(Exception error){failure=friendlyError(error);}
       final String error=failure;
-      runOnUiThread(()->{if(!error.isEmpty()){showNotice("安装失败："+error,true);return;}afterStaticIndexChanged("已安装");});
+      final StaticIndexInfo info=installed;
+      runOnUiThread(()->{if(!error.isEmpty()){showNotice("安装失败："+error,true);return;}afterStaticIndexChanged("已安装",info);});
     });
   }
 
   void afterStaticIndexChanged(String verb){
+    afterStaticIndexChanged(verb,null);
+  }
+
+  void afterStaticIndexChanged(String verb,StaticIndexInfo preferred){
     if(core==null)return;
     List<StaticIndexInfo> candidates=staticIndexCandidates();
-    StaticIndexInfo newest=null;
+    StaticIndexInfo newest=preferred==null?null:staticIndexInfo(candidates,preferred.id);
     for(StaticIndexInfo info:candidates)if(newest==null||info.builtAt>newest.builtAt)newest=info;
-    if(newest!=null)sessionStaticIndexId=newest.id;
+    if(newest!=null){sessionStaticIndexId=newest.id;sessionStaticIndexEnabled=true;}
     staticIndexApplied=false;ensureStaticIndexApplied();
     persistSearchSettings();syncStaticIndexUi();renderStaticIndexCandidates();
+    refreshStaticIndexLoadState(60);
     if(newest!=null)showNotice(verb+"："+staticIndexName(newest)+"（建立日期 "+staticIndexTime(newest.builtAt)+"）",false);
     else showNotice(verb+"完成",false);
   }
@@ -1438,8 +1457,25 @@ public class MainActivity extends Activity {
     if(staticIndexSummaryText!=null){
       StaticIndexInfo selected=staticIndexInfo(candidates,sessionStaticIndexId);
       staticIndexSummaryText.setVisibility(available?View.VISIBLE:View.GONE);
-      staticIndexSummaryText.setText(available&&selected!=null?"当前索引："+staticIndexName(selected)+" · "+staticIndexEntryText(selected):"");
+      String state="";
+      if(available&&selected!=null&&core!=null){
+        if(core.staticIndexSnapshotReady())state=" · 已就绪";
+        else if(!core.staticIndexLoadError().isEmpty())state=" · 加载失败："+core.staticIndexLoadError();
+        else state=" · 正在加载…";
+      }
+      staticIndexSummaryText.setText(available&&selected!=null?"当前索引："+staticIndexName(selected)+" · "+staticIndexEntryText(selected)+state:"");
     }
+  }
+  void refreshStaticIndexLoadState(int remaining){
+    final int generation=++staticIndexRefreshGeneration;
+    syncStaticIndexUi();
+    pollStaticIndexLoadState(generation,remaining);
+  }
+
+  private void pollStaticIndexLoadState(int generation,int remaining){
+    if(generation!=staticIndexRefreshGeneration||core==null||remaining<=0)return;
+    if(core.staticIndexSnapshotReady()||!core.staticIndexLoadError().isEmpty()){syncStaticIndexUi();return;}
+    ui.postDelayed(()->{if(generation!=staticIndexRefreshGeneration)return;syncStaticIndexUi();pollStaticIndexLoadState(generation,remaining-1);},700L);
   }
 
   void renderStaticIndexCandidates(){
@@ -1509,6 +1545,7 @@ public class MainActivity extends Activity {
     card.setTag("static-index-section");
     card.setContentDescription("静态索引：启用开关、候选列表、添加索引文件与安装 全源索引");
     renderStaticIndexCandidates();
+    if(core!=null&&sessionStaticIndexEnabled&&!core.staticIndexSnapshotReady()&&core.staticIndexLoadError().isEmpty())refreshStaticIndexLoadState(60);
     return card;
   }
 
@@ -2045,7 +2082,7 @@ LinearLayout buildIndexProgressCard(){LinearLayout card=new LinearLayout(this);c
         if(q.isEmpty())return;if("网页搜索".equals(sessionSearchCategory)){homeSearchHistoryOnly=false;homeSearchRequested=true;LanzouWebActivity.saveSharedSearchQuery(this,q);if(search!=null){if(!q.equals(search.getText().toString())){search.setText(q);search.setSelection(q.length());}search.clearFocus();((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);}openWebSearch(q);return;}if(singleCharApiOnlyNeedsPrompt(q)){showSingleCharApiPrompt(q);return;}homeSearchHistoryOnly=false;homeSearchRequested=true;if(!homeSearchFocused)showHomeSearchMode(false);saveSearchHistory(q);if(search!=null){if(!q.equals(search.getText().toString())){search.setText(q);search.setSelection(q.length());}search.clearFocus();((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);}if(selectionMode)exitSelection();clearFolderTrail();folderRootSources=false;activeSource=home;activeSearchQuery=q;systemBackAction=this::exitHomeSearchFocus;final int session=++searchGeneration,points=q.codePointCount(0,q.length());final String category=sessionSearchCategory;final int searchMode=sessionSearchMode,searchModeMask=sessionSearchModeMask;final Set<String> sourceNameScope=homeSearchAllowedCategoryIds(category);final List<Models.Item> homeSnapshot=new ArrayList<>(homeItems);synchronized(globalSearch){globalSearch.query=q;globalSearch.source="";globalSearch.right=points<2?"单字目录解析":searchMode==Models.SearchOptions.MODE_API?"API 搜索":searchMode==Models.SearchOptions.MODE_INDEX?"仅索引匹配":"目录缓存优先";globalSearch.active=0;globalSearch.done=0;globalSearch.total=0;globalSearch.pages=0;globalSearch.percent=0;globalSearch.failures=0;globalSearch.failureDetails.clear();globalSearch.folderCount=0;globalSearch.running=true;globalSearch.nameOnly=false;globalSearch.indexOnly=points>=2&&searchMode==Models.SearchOptions.MODE_INDEX;globalSearch.paused=false;globalSearch.items.clear();globalSearch.byUrl.clear();globalSearch.notifyAll();}seedSearchCache(q);renderSearchResults();if(category.equals("网页搜索")){setDirectoryIndexSearchPaused(false);finishSearchJob(session);openWebSearch(q);return;}if(category.equals("其他网站")){acceptSearchBatch(session,webSourceSearchItems(q));finishSearchJob(session);return;}if(category.equals("全部")&&!homeScopeSelection.hasCategories())acceptSearchBatch(session,webSourceSearchItems(q));if(points>=2)setDirectoryIndexSearchPaused(true);else showNotice("单字搜索将使用目录解析；仅 API 时不适合单字搜索",false);
     io.execute(()->{try{
       if(homeScopeSelection.hasCategories()){acceptSearchBatch(session,homeScopeSelection.categoryItems(q));finishSearchJob(session);return;}
-      Set<String> allowedSources=intersectSourceIds(searchAllowedSourceIds(category,searchMode),homeSourceCategoryIds());int sourceTotal=sessionSearchConcurrency<=0?0:searchableSourceTotal(allowedSources);Models.SearchOptions options=searchOptions(sourceTotal).withModeMask(searchModeMask).withScopeSources(homeScopeSelection.sources());synchronized(globalSearch){if(session!=searchGeneration)return;globalSearch.total=sourceTotal;}queueSearchRefresh(session);boolean fastIndex=points>=2&&(sessionIndexEnabled||options.indexOnly());Future<?> cachedResults=foregroundSearchIo.submit(()->{try{if(session!=searchGeneration)return;if(!options.scopeSources.isEmpty()){acceptSearchBatch(session,homeScopeSelection.cachedItems(q));return;}if(fastIndex){List<Models.Item> immediate=core.cachedPartialIndexMatches(q,allowedSources,fuzzyIndexEnabled());acceptSearchBatch(session,immediate);if(session!=searchGeneration)return;Set<String> delivered=new LinkedHashSet<>();for(Models.Item hit:immediate)delivered.add(firstNonEmpty(hit.url,hit.shareUrl));acceptSearchBatch(session,core.cachedIndexRemainder(q,allowedSources,fuzzyIndexEnabled(),delivered));}if(session!=searchGeneration)return;acceptSearchBatch(session,core.sourceNameItems(q,sourceNameScope));if(points>=2&&!options.indexOnly())acceptSearchBatch(session,readDailySearchCache(q,allowedSources,options));}catch(Exception ignored){}finally{if(points>=2&&options.indexOnly())finishSearchJob(session);}});if(points>=2&&options.indexOnly())return;List<Models.Item> homeLocal=allowedSources==null||allowedSources.contains(sourceKey(home))?homeSnapshot:new ArrayList<>();String homeId=sourceKey(home);for(Models.Item item:homeLocal){if(item.source.isEmpty())item.source=home.title;if(item.sourceId.isEmpty())item.sourceId=homeId;}if(points<2){try{homeLocal.addAll(core.localSourceItems(allowedSources));}catch(Exception ignored){}String key=q.toLowerCase(Locale.ROOT);List<Models.Item> matches=new ArrayList<>();for(Models.Item item:homeLocal)if(folderMatchRank(item.title.toLowerCase(Locale.ROOT),key,sessionSearchFuzzyMatching)>=0)matches.add(item);acceptSearchBatch(session,matches);queueSearchRefresh(session);}List<Models.Item> result=core.search(q,home,homeLocal,options,allowedSources,new Models.Progress(){
+      Set<String> allowedSources=intersectSourceIds(searchAllowedSourceIds(category,searchMode),homeSourceCategoryIds());int sourceTotal=sessionSearchConcurrency<=0?0:searchableSourceTotal(allowedSources);Models.SearchOptions options=searchOptions(sourceTotal).withModeMask(searchModeMask).withScopeSources(homeScopeSelection.sources());synchronized(globalSearch){if(session!=searchGeneration)return;globalSearch.total=sourceTotal;}queueSearchRefresh(session);boolean fastIndex=points>=2&&(sessionIndexEnabled||options.indexOnly()||sessionStaticIndexEnabled);Future<?> cachedResults=foregroundSearchIo.submit(()->{try{if(session!=searchGeneration)return;if(!options.scopeSources.isEmpty()){acceptSearchBatch(session,homeScopeSelection.cachedItems(q));return;}if(fastIndex){List<Models.Item> immediate=core.cachedPartialIndexMatches(q,allowedSources,fuzzyIndexEnabled());acceptSearchBatch(session,immediate);if(session!=searchGeneration)return;Set<String> delivered=new LinkedHashSet<>();for(Models.Item hit:immediate)delivered.add(firstNonEmpty(hit.url,hit.shareUrl));acceptSearchBatch(session,core.cachedIndexRemainder(q,allowedSources,fuzzyIndexEnabled(),delivered));String staticError=core.staticIndexLoadError();if(sessionStaticIndexEnabled&&!staticError.isEmpty()&&session==searchGeneration)addSearchFailure(session,"","静态索引",staticError);}if(session!=searchGeneration)return;acceptSearchBatch(session,core.sourceNameItems(q,sourceNameScope));if(points>=2&&!options.indexOnly())acceptSearchBatch(session,readDailySearchCache(q,allowedSources,options));}catch(Exception ignored){}finally{if(points>=2&&options.indexOnly())finishSearchJob(session);}});if(points>=2&&options.indexOnly())return;List<Models.Item> homeLocal=allowedSources==null||allowedSources.contains(sourceKey(home))?homeSnapshot:new ArrayList<>();String homeId=sourceKey(home);for(Models.Item item:homeLocal){if(item.source.isEmpty())item.source=home.title;if(item.sourceId.isEmpty())item.sourceId=homeId;}if(points<2){try{homeLocal.addAll(core.localSourceItems(allowedSources));}catch(Exception ignored){}String key=q.toLowerCase(Locale.ROOT);List<Models.Item> matches=new ArrayList<>();for(Models.Item item:homeLocal)if(folderMatchRank(item.title.toLowerCase(Locale.ROOT),key,sessionSearchFuzzyMatching)>=0)matches.add(item);acceptSearchBatch(session,matches);queueSearchRefresh(session);}List<Models.Item> result=core.search(q,home,homeLocal,options,allowedSources,new Models.Progress(){
         @Override public boolean isCancelled(){return session!=searchGeneration;}
         @Override public boolean awaitIfPaused(){synchronized(globalSearch){while(session==searchGeneration&&globalSearch.paused)try{globalSearch.wait();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();return false;}return session==searchGeneration;}}
                 @Override public void onBatch(List<Models.Item> batch){acceptSearchBatch(session,batch);}

@@ -48,13 +48,13 @@ final class SourceListWindow {
   }
   private void mount(int cursor,int start,int end,int count,int cell,int rowHeight,boolean collection,Map<String,View> previous,int ticket){
     if(disposed||ticket!=generation||session!=owner.navigationSession||owner.sourceGrid!=grid)return;
-    int stop=Math.min(end,cursor+4);long began=System.nanoTime();
+    int stop=Math.min(end,cursor+(cursor==start?12:4));long began=System.nanoTime();
     for(;cursor<stop;cursor++){
       int i=cursor;
       Models.Source source=values.get(i);String id=owner.sourceKey(source);View row=previous.remove(id);if(row==null)row=collection?owner.inlineSourcePage.row(source):owner.sourceRow(source);
       GridLayout.LayoutParams params=new GridLayout.LayoutParams(GridLayout.spec((i-start)/count),GridLayout.spec((i-start)%count));
       params.width=cell;params.height=rowHeight-owner.dp(2);params.setMargins(owner.dp(4),owner.dp(1),owner.dp(4),owner.dp(1));grid.addView(row,params);mounted.put(id,row);
-      if(System.nanoTime()-began>6_000_000L){cursor++;break;}
+      if(System.nanoTime()-began>(cursor<=start+12?8_000_000L:6_000_000L)){cursor++;break;}
     }
     if(cursor<end){final int next=cursor;grid.postOnAnimation(()->mount(next,start,end,count,cell,rowHeight,collection,previous,ticket));}
     if(owner.sourceSelectionMode)owner.updateSourceSelectionSummary();

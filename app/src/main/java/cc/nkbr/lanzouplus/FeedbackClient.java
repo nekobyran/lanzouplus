@@ -18,7 +18,7 @@ import org.json.JSONObject;
 
 /** Feedback transport and local identity state. All calls are blocking and run off the UI thread. */
 final class FeedbackClient {
-  static final String API_BASE = "https://lanzoumarket.nkbr.cc";
+  static final String API_BASE = ServiceEndpoints.MADABASE_BASE;
   static final String HISTORY_URL =
       "https://raw.githubusercontent.com/nekobyran/lanzouplus-feedback/main/feedback.json";
   private static final String PREFS = "feedback";
@@ -205,7 +205,7 @@ final class FeedbackClient {
       throw new FeedbackContract.Failure("invalid_body", "反馈请求格式无效");
     }
     try {
-      return transport.post(API_BASE + "/api/v1/feedback", payload.toString(), token);
+      return transport.post(ServiceEndpoints.currentBase(context) + "/api/v1/feedback", payload.toString(), token);
     } catch (IOException network) {
       throw networkFailure(network);
     }

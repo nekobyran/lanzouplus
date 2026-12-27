@@ -233,10 +233,12 @@ final class StaticIndexStore {
     final java.util.function.Consumer<Models.Item> sink;
     final Set<String> sources=new HashSet<>();
     int entries,invalid;
+    long referenceTime;
     EntryAccumulator(java.util.function.Consumer<Models.Item> sink){this.sink=sink;}
     void accept(String raw){
       try{
         Models.Item item=LanzouCore.indexJsonToItem(new JSONObject(raw));
+        if(referenceTime>0L)item.time=SearchOrdering.normalizeCapturedTime(item.time,referenceTime);
         entries++;
         String source=item.source==null?"":item.source.trim();
         if(source.isEmpty()&&item.sourceId!=null)source=item.sourceId.trim();
@@ -305,6 +307,24 @@ final class StaticIndexStore {
 
   private static boolean isEntryKey(String token){return "entries".equals(token)||"items".equals(token)||"list".equals(token)||"rows".equals(token);}
 
+  private static long metadataLong(StringBuilder header,String key){
+    int at=header.indexOf("\""+key+"\"");
+    if(at<0)return 0L;
+    int colon=header.indexOf(":",at+key.length()+2);
+    if(colon<0)return 0L;
+    int index=colon+1;
+    while(index<header.length()&&Character.isWhitespace(header.charAt(index)))index++;
+    long value=0L;
+    int digits=0;
+    while(index<header.length()){
+      char ch=header.charAt(index++);
+      if(ch<'0'||ch>'9')break;
+      if(digits++>=18)return 0L;
+      value=value*10L+(ch-'0');
+    }
+    return digits==0?0L:value;
+  }
+
   /** The metadata prefix ends at whichever entry-array key this legacy file used. */
   private static int lastEntryKeyMarker(StringBuilder header){
     int marker=-1;
@@ -336,6 +356,8 @@ final class StaticIndexStore {
           inString=false;
           String token=header.substring(stringStart+1,header.length()-1);
           if(expectKey&&isEntryKey(token)&&nextNonSpaceIsArray(reader)){
+            long builtAt=metadataLong(header,"builtAt");
+            if(builtAt>0L)entries.referenceTime=builtAt;
             header.setLength(stringStart-1);
             readEntriesArray(reader,entries);
             return;

@@ -13,14 +13,14 @@ import org.json.JSONObject;
 /** Blocking repository comment requests, called from the activity IO executor. */
 final class RepositoryCommentsClient {
   private final Context context;
-  private static final String URL_BASE = FeedbackClient.API_BASE + "/api/v1/repository-comments";
+  private String urlBase(){return ServiceEndpoints.currentBase(context)+"/api/v1/repository-comments";}
 
   RepositoryCommentsClient(Context context) {
     this.context = context.getApplicationContext();
   }
 
   JSONObject page(String githubUrl, int offset) throws Exception {
-    return request("GET", URL_BASE + "?githubUrl=" + URLEncoder.encode(githubUrl, "UTF-8")
+    return request("GET", urlBase() + "?githubUrl=" + URLEncoder.encode(githubUrl, "UTF-8")
         + "&offset=" + offset + "&limit=20", null, "");
   }
 
@@ -33,7 +33,7 @@ final class RepositoryCommentsClient {
     } catch (Exception unavailable) {
       // Anonymous comments are supported when no account is available.
     }
-    request("POST", URL_BASE, new JSONObject().put("githubUrl", githubUrl)
+    request("POST", urlBase(), new JSONObject().put("githubUrl", githubUrl)
         .put("content", content).toString(), token);
   }
 

@@ -1,5 +1,6 @@
 package cc.nkbr.lanzouplus;
 
+import android.content.Context;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
@@ -9,7 +10,7 @@ import org.json.*;
 
 /** Repository content and cached presentation belong to GitHub; the market records its identity. */
 final class MarketRepositoryClient {
-  static final String MARKET_ORIGIN="https://lanzoumarket.nkbr.cc";
+  static final String MARKET_ORIGIN=ServiceEndpoints.MADABASE_BASE;
   /** Public GitHub repository that publishes the ordinary market catalog and announcements. */
   static final String MARKET_STATIC_ORIGIN="https://raw.githubusercontent.com/nekobyran/lanzouplus-market/main/";
   static final String STATIC_CATALOG_FILE="market.json";
@@ -141,6 +142,7 @@ final class MarketRepositoryClient {
   }
   private final File directory;
   private final Transport transport;
+  private final java.util.function.Supplier<String> apiBase;
   private static final java.util.concurrent.atomic.AtomicLong REFRESH_SEQUENCE=
       new java.util.concurrent.atomic.AtomicLong();
   /** Activity recreation creates a new client, so README reuse ends with that client. */
@@ -152,8 +154,10 @@ final class MarketRepositoryClient {
   /** Session snapshot of the static catalog so paging never repeats a GitHub request. */
   private final Object catalogLock=new Object();
   private List<CatalogEntry> sessionCatalog;
-  MarketRepositoryClient(File directory){this(directory,MarketRepositoryClient::httpGet);}
-  MarketRepositoryClient(File directory,Transport transport){this.directory=directory;this.transport=transport;}
+  MarketRepositoryClient(File directory){this(directory,MarketRepositoryClient::httpGet,()->MARKET_ORIGIN);}
+  MarketRepositoryClient(File directory,Context context){this(directory,MarketRepositoryClient::httpGet,()->ServiceEndpoints.currentBase(context));}
+  MarketRepositoryClient(File directory,Transport transport){this(directory,transport,()->MARKET_ORIGIN);}
+  MarketRepositoryClient(File directory,Transport transport,java.util.function.Supplier<String> apiBase){this.directory=directory;this.transport=transport;this.apiBase=apiBase;}
 
   synchronized Document cached(String raw)throws Exception{
     File file=cacheFile(raw);if(!file.isFile())return null;
@@ -567,11 +571,12 @@ final class MarketRepositoryClient {
     if(LanzouCore.parseSourceDocument(sourceJson).isEmpty())throw new IOException("仓库至少需要一个有效源");
     transport.get(freshUrl(root+metadata.readme),README_LIMIT);
     if(progress!=null)progress.status("正在申请市场检测码…");
-    JSONObject preflight=transport.post(MARKET_ORIGIN+"/api/v1/repositories/preflight",
+    String serviceBase=apiBase.get();
+    JSONObject preflight=transport.post(serviceBase+"/api/v1/repositories/preflight",
         new JSONObject().put("githubUrl",url));
     String code=preflight.getString("verificationCode");
     if(progress!=null)progress.status(listed==null?"正在上传新市场资料…":"正在更新市场目录…");
-    JSONObject saved=transport.post(MARKET_ORIGIN+"/api/v1/repositories",
+    JSONObject saved=transport.post(serviceBase+"/api/v1/repositories",
         new JSONObject().put("githubUrl",url).put("verificationCode",code)
             .put("description",description));
     String operation=saved.optString("operation",saved.optBoolean("created")?"created":"updated");

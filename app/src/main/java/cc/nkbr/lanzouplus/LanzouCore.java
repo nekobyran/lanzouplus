@@ -428,6 +428,8 @@ final class LanzouCore extends LanzouNetworkEngine {
   private final Object sourcePlanLock=new Object();
   private volatile List<Models.Source> preparedSearchCatalog;
   private volatile int preparedSearchCatalogRevision=-1;
+  private volatile String cachedUserSourcesRaw;
+  private volatile List<Models.Source> cachedUserSources;
   private volatile BooleanSupplier indexPauseSupplier;
   private final java.util.concurrent.atomic.AtomicBoolean closed=new java.util.concurrent.atomic.AtomicBoolean();
   private final Object sourceNameIndexLock=new Object();
@@ -828,7 +830,7 @@ final class LanzouCore extends LanzouNetworkEngine {
   }
 
   synchronized MarketRepositoryClient marketRepositories(){
-    if(repositoryClient==null)repositoryClient=new MarketRepositoryClient(new File(context.getFilesDir(),"market-repositories"));
+    if(repositoryClient==null)repositoryClient=new MarketRepositoryClient(new File(context.getFilesDir(),"market-repositories"),context);
     return repositoryClient;
   }
 
@@ -1713,14 +1715,86 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   private static Set<String> loadRemovedSourcesLocked(SharedPreferences preferences){Set<String> out=new LinkedHashSet<>();try{JSONArray values=new JSONArray(preferences.getString(REMOVED_SOURCE_KEY,"[]"));for(int i=0;i<values.length();i++){String value=values.optString(i);if(!value.isEmpty())out.add(sourceKey(value));}}catch(Exception ignored){}return out;}
 
+  private static List<Models.Source> copySources(List<Models.Source> values){
+    List<Models.Source> out=new ArrayList<>(values.size());
+    for(Models.Source value:values)out.add(copySource(value));
+    return out;
+  }
+
   private List<Models.Source> loadUserSourcesLocked(){
-    List<Models.Source> out=new ArrayList<>();SharedPreferences preferences=context.getSharedPreferences(USER_SOURCE_PREFS,Context.MODE_PRIVATE);String raw=preferences.getString(USER_SOURCE_KEY,"[]");
+    SharedPreferences preferences=context.getSharedPreferences(USER_SOURCE_PREFS,Context.MODE_PRIVATE);
+    String raw=preferences.getString(USER_SOURCE_KEY,"[]");
+    boolean iconRoles=preferences.getBoolean("icon_roles_v189",false);
+    String normalizedRaw=raw==null?"[]":raw;
+    List<Models.Source> cached=cachedUserSources;
+    if(iconRoles&&cached!=null&&normalizedRaw.equals(cachedUserSourcesRaw))return copySources(cached);
+    List<Models.Source> out=new ArrayList<>();
+    String finalRaw=normalizedRaw;
+    boolean persist=true;
     try{
-      Object parsed=new JSONTokener(raw==null?"[]":raw).nextValue();JSONArray values;boolean changed;if(parsed instanceof JSONObject){JSONObject root=(JSONObject)parsed;values=root.optJSONArray("sources");changed=root.optInt("version")!=2;}else if(parsed instanceof JSONArray){values=(JSONArray)parsed;changed=true;}else return out;if(values==null)return out;
-      Map<String,Models.Source> baselines=new HashMap<>();try{for(Models.Source source:builtInSources())baselines.put(sourceId(source),source);}catch(IOException ignored){}
-      LinkedHashMap<String,Models.Source> unique=new LinkedHashMap<>();for(int i=0;i<values.length();i++){JSONObject value=values.optJSONObject(i);if(value==null){changed=true;continue;}try{JSONArray rawMembers=value.optJSONArray("members");if(value.optInt("kind")==Models.SOURCE_COMPOSITE&&rawMembers!=null)for(int j=0;j<rawMembers.length();j++){JSONObject rawMember=rawMembers.optJSONObject(j);if(rawMember==null||!rawMember.has("id")||!rawMember.has("parent")||!rawMember.has("searchable")){changed=true;break;}int kind=rawMember.optInt("kind");if((kind==Models.MEMBER_FILE||kind==Models.MEMBER_DIRECTORY)&&(!rawMember.optBoolean("lightweight")||rawMember.has("title")||rawMember.has("size")||rawMember.has("time")||rawMember.has("description")))changed=true;}Models.Source source=sourceFromJson(value);if(!preferences.getBoolean("icon_roles_v189",false)&&(source.kind==Models.SOURCE_SINGLE||source.kind==Models.SOURCE_WEB||source.kind==Models.SOURCE_COMPOSITE)){String oldIcon=firstSoftwareIcon(source);if(!oldIcon.isEmpty()&&source.avatarUrl.equals(oldIcon)){if(source.iconUrl.isEmpty())source.iconUrl=oldIcon;source.avatarUrl="";changed=true;}}String id=sourceId(source);Models.Source baseline=baselines.get(id);if(baseline!=null&&baseline.kind==Models.SOURCE_COMPOSITE&&source.kind==Models.SOURCE_COMPOSITE&&!source.overlay){source=compositeOverlay(baseline,source);changed=true;}else if(source.overlay&&baseline==null){changed=true;continue;}if(unique.put(id,source)!=null)changed=true;if(value.optInt("v",1)!=2)changed=true;}catch(Exception ignored){changed=true;}}
-      out.addAll(unique.values());List<Models.Source> ancestryScope=new ArrayList<>(baselines.values());ancestryScope.addAll(out);if(completeChildDirectoryParents(ancestryScope))changed=true;if(changed||!preferences.getBoolean("icon_roles_v189",false))preferences.edit().putString(USER_SOURCE_KEY,sourceDocument(out).toString()).putBoolean("icon_roles_v189",true).commit();
-    }catch(Exception ignored){}
+      Object parsed=new JSONTokener(normalizedRaw).nextValue();
+      JSONArray values;
+      boolean changed;
+      if(parsed instanceof JSONObject){
+        JSONObject root=(JSONObject)parsed;
+        values=root.optJSONArray("sources");
+        changed=root.optInt("version")!=2;
+      }else if(parsed instanceof JSONArray){
+        values=(JSONArray)parsed;
+        changed=true;
+      }else return out;
+      if(values==null)return out;
+      Map<String,Models.Source> baselines=new HashMap<>();
+      try{for(Models.Source source:builtInSources())baselines.put(sourceId(source),source);}catch(IOException ignored){}
+      LinkedHashMap<String,Models.Source> unique=new LinkedHashMap<>();
+      for(int i=0;i<values.length();i++){
+        JSONObject value=values.optJSONObject(i);
+        if(value==null){changed=true;continue;}
+        try{
+          JSONArray rawMembers=value.optJSONArray("members");
+          if(value.optInt("kind")==Models.SOURCE_COMPOSITE&&rawMembers!=null)for(int j=0;j<rawMembers.length();j++){
+            JSONObject rawMember=rawMembers.optJSONObject(j);
+            if(rawMember==null||!rawMember.has("id")||!rawMember.has("parent")||!rawMember.has("searchable")){changed=true;break;}
+            int kind=rawMember.optInt("kind");
+            if((kind==Models.MEMBER_FILE||kind==Models.MEMBER_DIRECTORY)&&(!rawMember.optBoolean("lightweight")||rawMember.has("title")||rawMember.has("size")||rawMember.has("time")||rawMember.has("description")))changed=true;
+          }
+          Models.Source source=sourceFromJson(value);
+          if(!iconRoles&&(source.kind==Models.SOURCE_SINGLE||source.kind==Models.SOURCE_WEB||source.kind==Models.SOURCE_COMPOSITE)){
+            String oldIcon=firstSoftwareIcon(source);
+            if(!oldIcon.isEmpty()&&source.avatarUrl.equals(oldIcon)){
+              if(source.iconUrl.isEmpty())source.iconUrl=oldIcon;
+              source.avatarUrl="";
+              changed=true;
+            }
+          }
+          String id=sourceId(source);
+          Models.Source baseline=baselines.get(id);
+          if(baseline!=null&&baseline.kind==Models.SOURCE_COMPOSITE&&source.kind==Models.SOURCE_COMPOSITE&&!source.overlay){
+            source=compositeOverlay(baseline,source);
+            changed=true;
+          }else if(source.overlay&&baseline==null){
+            changed=true;
+            continue;
+          }
+          if(unique.put(id,source)!=null)changed=true;
+          if(value.optInt("v",1)!=2)changed=true;
+        }catch(Exception ignored){changed=true;}
+      }
+      out.addAll(unique.values());
+      List<Models.Source> ancestryScope=new ArrayList<>(baselines.values());
+      ancestryScope.addAll(out);
+      if(completeChildDirectoryParents(ancestryScope))changed=true;
+      if(changed||!iconRoles){
+        finalRaw=sourceDocument(out).toString();
+        persist=preferences.edit().putString(USER_SOURCE_KEY,finalRaw).putBoolean("icon_roles_v189",true).commit();
+      }
+    }catch(Exception ignored){
+      persist=false;
+    }
+    if(persist){
+      cachedUserSources=copySources(out);
+      cachedUserSourcesRaw=finalRaw;
+    }
     return out;
   }
 
@@ -1819,6 +1893,13 @@ final class LanzouCore extends LanzouNetworkEngine {
   static int adaptiveUiIoWorkers(int taskCount){if(taskCount<=0)return 0;Runtime runtime=Runtime.getRuntime();int processors=Math.max(1,runtime.availableProcessors());long maxBytes=Math.max(1L,runtime.maxMemory()),usedBytes=Math.max(0L,runtime.totalMemory()-runtime.freeMemory()),headroomBytes=Math.max(1L,maxBytes-usedBytes);double heapRatio=Math.min(1d,(double)headroomBytes/(double)maxBytes);long cpuBudget=Math.max(1L,(long)Math.ceil(processors+Math.sqrt((double)processors))),memoryBudget=Math.max(1L,(long)Math.ceil(processors*(1d+heapRatio)));return(int)Math.max(1L,Math.min((long)taskCount,Math.min((long)adaptiveNetworkWorkers(taskCount),Math.min(cpuBudget,memoryBudget))));}
         static int adaptiveImageWorkers(int taskCount){if(taskCount<=0)return 0;Runtime runtime=Runtime.getRuntime();int processors=Math.max(1,runtime.availableProcessors());long maxBytes=Math.max(1L,runtime.maxMemory()),usedBytes=Math.max(0L,runtime.totalMemory()-runtime.freeMemory()),headroomBytes=Math.max(1L,maxBytes-usedBytes);double heapRatio=Math.min(1d,(double)headroomBytes/(double)maxBytes);long cpuBudget=Math.max(1L,(long)Math.ceil(Math.sqrt((double)processors))),memoryBudget=Math.max(1L,(long)Math.ceil(processors*heapRatio));return(int)Math.max(1L,Math.min((long)taskCount,Math.min(cpuBudget,memoryBudget)));}
     static int adaptiveProfileImageWorkers(int taskCount){if(taskCount<=0)return 0;int image=Math.max(1,adaptiveImageWorkers(taskCount)),processors=Math.max(1,Runtime.getRuntime().availableProcessors());long target=Math.max(1L,(long)Math.ceil(Math.sqrt((double)image*Math.sqrt((double)processors))));return(int)Math.max(1L,Math.min((long)taskCount,Math.min((long)image,target)));}
+  /** Visible-folder metadata prefetch widens on fast devices and yields immediately under route pressure. */
+  static int folderMetadataPrefetchBudget(int candidates){
+    if(candidates<=0)return 0;
+    int base=Math.min(8,Math.max(2,adaptiveProfileImageWorkers(candidates)));
+    int pressure=Math.max(0,ROUTE_PRESSURE.get());
+    return Math.max(1,Math.min(candidates,base/(1+pressure)));
+  }
   static int adaptiveHydrationWorkers(int taskCount){if(taskCount<=0)return 0;int network=Math.max(1,adaptiveNetworkWorkers(taskCount)),ui=Math.max(1,adaptiveUiIoWorkers(taskCount));long target=Math.max(1L,(long)Math.ceil(Math.sqrt((double)network*(double)ui)));return(int)Math.max(1L,Math.min((long)taskCount,Math.min((long)network,target)));}
   /** Background crawling deliberately keeps interactive headroom instead of consuming the full network window. */
         static int adaptiveBackgroundWorkers(int requested,int taskCount){if(taskCount<=0)return 0;int demand=requested<=0?taskCount:Math.min(Math.max(1,requested),taskCount);int capacity=Math.max(1,adaptiveNetworkWorkers(demand));int reserved=(int)Math.floor(Math.sqrt(capacity));return Math.max(1,Math.min(demand,capacity-reserved));}

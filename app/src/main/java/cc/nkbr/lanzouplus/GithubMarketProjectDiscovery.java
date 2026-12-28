@@ -102,7 +102,7 @@ final class GithubMarketProjectDiscovery {
     String url=MarketRepository.canonicalUrl(repo.getString("html_url"));
     String owner=repo.getJSONObject("owner").getString("login"),name=repo.getString("name");
     if(!url.equalsIgnoreCase("https://github.com/"+owner+"/"+name))throw new IOException("GitHub 仓库信息不一致");
-    MarketRepositoryClient.Document document=new MarketRepositoryClient(cache,transport).load(url,force);
+    MarketRepositoryClient.Document document=new MarketRepositoryClient(cache,transport).load(url,force,true);
     document.metadata.validateSubmission(url);
     LinkedHashSet<String> managed=new LinkedHashSet<>();
     managed.add(MarketProject.METADATA_ENTRY);managed.add(document.metadata.sources);managed.add(document.metadata.readme);

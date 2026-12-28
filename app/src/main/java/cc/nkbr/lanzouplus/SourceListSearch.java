@@ -6,6 +6,12 @@ import java.util.function.BooleanSupplier;
 
 /** Keeps search text and ranking out of the UI thread; only the latest request is displayed. */
 final class SourceListSearch {
+  static String sourceListCorpus(Models.Source source,boolean includeMembers){
+    StringBuilder out=new StringBuilder("t:").append(source.title).append('\n');
+    for(String value:new String[]{source.publisher,source.description,source.url,MainActivity.categoryText(source.categories)})out.append("e:").append(value.replace('\n',' ')).append('\n');
+    if(includeMembers)for(Models.SourceMember member:source.members){out.append("t:").append(member.title.replace('\n',' ')).append('\n');out.append("e:").append(member.url).append('\n').append("e:").append(member.description.replace('\n',' ')).append('\n');}
+    return out.toString();
+  }
   static final class Entry {
     final Models.Source source;
     String[] titles,extras;
@@ -20,7 +26,7 @@ final class SourceListSearch {
     /** The corpus keeps its "t:"/"e:" markers, so the split runs once per rebuild and the query loop copies nothing. */
     private void fold(){
       List<String> titleValues=new ArrayList<>(),extraValues=new ArrayList<>();
-      for(String field:MainActivity.sourceListCorpus(source,members).toLowerCase(Locale.ROOT).split("\n")){
+      for(String field:sourceListCorpus(source,members).toLowerCase(Locale.ROOT).split("\n")){
         if(field.length()<2)continue;
         if(field.startsWith("t:"))titleValues.add(field.substring(2));else extraValues.add(field.substring(2));
       }

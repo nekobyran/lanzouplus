@@ -31,12 +31,12 @@ final class InlineSourcePage {
 
   InlineSourcePage(MainActivity owner){this.owner=owner;}
   static void open(MainActivity owner,Models.Source source,boolean refresh){
-    if(owner.pageKind!=1||owner.sourceGrid==null)owner.showSources((MainActivity.SourceListPageState)null);
+    if(owner.pageKind!=1||owner.sourceGrid==null)owner.showSources((SourceListPageState)null);
     if(owner.inlineSourcePage==null)owner.inlineSourcePage=new InlineSourcePage(owner);
     owner.inlineSourcePage.enter(source,refresh);
   }
   static void openHistory(MainActivity owner,Models.Source source,BrowserHistory.Entry entry){
-    if(owner.pageKind!=1||owner.sourceGrid==null)owner.showSources((MainActivity.SourceListPageState)null);
+    if(owner.pageKind!=1||owner.sourceGrid==null)owner.showSources((SourceListPageState)null);
     if(owner.inlineSourcePage==null)owner.inlineSourcePage=new InlineSourcePage(owner);
     owner.inlineSourcePage.restoreHistory(entry);
     owner.inlineSourcePage.enter(source,false);
@@ -136,16 +136,35 @@ final class InlineSourcePage {
   private void load(Level level,boolean refresh){
     final int ticket=++request,session=owner.navigationSession;
     owner.sourceHeading.setText("正在读取 "+level.source.title+"…");
-    owner.io.execute(()->{
+    boolean repository=level.source.kind==Models.SOURCE_REPOSITORY;
+    (repository?owner.folderMetadataIo:owner.folderCacheIo).execute(()->{
       try{
         List<Models.Source> values;Level loaded=new Level(level.source,Collections.emptyList());
-        if(level.source.kind==Models.SOURCE_REPOSITORY)values=owner.core.repositorySources(level.source,refresh);
+        if(repository){
+          MarketRepositoryClient.Document cached=owner.core.marketRepositories().cached(level.source.url);
+          if(cached!=null&&cached.sourcesLoaded){
+            boolean fresh=!refresh&&System.currentTimeMillis()-cached.checkedAt<3600000L;
+            if(fresh)values=cached.sources();
+            else{
+              if(level.values.isEmpty()&&historyRoute==null){
+                List<Models.Source> previous=cached.sources();
+                owner.runOnUiThread(()->{
+                  if(ticket!=request||session!=owner.navigationSession||owner.inlineSourcePage!=this||owner.root!=shell)return;
+                  level.values=previous;
+                  display(level);
+                });
+              }
+              values=owner.core.repositorySources(level.source,refresh);
+            }
+          }else values=owner.core.repositorySources(level.source,refresh);
+        }
         else{
-          Models.Folder folder=owner.core.compositeSnapshot(level.source);
+          Models.Folder folder=owner.core.compositeSnapshot(owner.runtimeLanzouSource(level.source));
           values=children(loaded,folder.items);
         }
         owner.runOnUiThread(()->{
           if(ticket!=request||session!=owner.navigationSession||owner.inlineSourcePage!=this||owner.root!=shell)return;
+          if(!level.values.isEmpty())capture();
           level.items.clear();level.items.putAll(loaded.items);level.rows.clear();level.rows.putAll(loaded.rows);level.values=values;display(level);advanceHistoryRestore(level);
         });
       }catch(Exception error){owner.runOnUiThread(()->{
@@ -238,6 +257,6 @@ final class InlineSourcePage {
     if(depth==0&&level.values.isEmpty())owner.loadSourcePageSnapshot(owner.navigationSession,level.values,owner.sourceGrid,owner.sourceFilter,owner.sourceHeading);
   }
   private void rebuild(){
-    capture();owner.showSources((MainActivity.SourceListPageState)null);owner.inlineSourcePage=this;attach();display(levels.get(levels.size()-1));
+    capture();owner.showSources((SourceListPageState)null);owner.inlineSourcePage=this;attach();display(levels.get(levels.size()-1));
   }
 }

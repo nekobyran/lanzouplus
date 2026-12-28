@@ -10,7 +10,7 @@ import android.widget.TextView;
 
 /** Home search options, anchored to the right edge of the search bar. */
 final class HomeSearchQuickMenu {
-  static void show(MainActivity owner, MainActivity.SearchCategoryPicker picker, Runnable chooseScope) {
+  static void show(MainActivity owner, SearchCategoryPicker picker, Runnable chooseScope) {
     if (picker == null || picker.trigger.getWindowToken() == null) return;
     owner.ensureStaticIndexApplied();
     final PopupWindow[] holder = {null};

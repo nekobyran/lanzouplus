@@ -126,14 +126,17 @@ final class MarketRepositoryClient {
       out.title=metadata.title;out.publisher=metadata.publisher.isEmpty()?ownerLogin():metadata.publisher;out.description=metadata.description;
       out.avatarUrl=metadata.publisherAvatar.isEmpty()?ownerAvatar:metadata.assetUrl(rawRoot,metadata.publisherAvatar);
       out.iconUrl=metadata.assetUrl(rawRoot,metadata.icon);out.repositoryVersion=metadata.version;out.repositoryVersionMode=metadata.versionMode;
-      out.categories.addAll(metadata.categories);int types=0;for(Models.Source source:sources()){if(source.categories.contains(SourceCategories.LANZOU))types|=1;if(source.categories.contains(SourceCategories.OTHER))types|=2;}SourceCategories.automatic(out.categories,types);return out;
+      out.categories.addAll(metadata.categories);int types=0;for(Models.Source source:parsed()){if(source.categories.contains(SourceCategories.LANZOU))types|=1;if(source.categories.contains(SourceCategories.OTHER))types|=2;}SourceCategories.automatic(out.categories,types);return out;
     }
     /** The GitHub owner login: the documented publisher fallback when metadata omits one. */
     String ownerLogin(){String identity=githubUrl.substring("https://github.com/".length());return identity.substring(0,identity.indexOf('/'));}
-    synchronized List<Models.Source> sources()throws Exception{
+    private synchronized List<Models.Source> parsed()throws Exception{
       if(!sourcesLoaded)return Collections.emptyList();
       if(parsedSources==null){parsedSources=LanzouCore.parseSourceDocument(sourceJson);for(Models.Source value:parsedSources)value.repositoryUrl=githubUrl;}
-      List<Models.Source> values=new ArrayList<>();for(Models.Source value:parsedSources)values.add(LanzouCore.copySource(value));return values;
+      return parsedSources;
+    }
+    List<Models.Source> sources()throws Exception{
+      List<Models.Source> values=new ArrayList<>();for(Models.Source value:parsed())values.add(LanzouCore.copySource(value));return values;
     }
     String sourceIconUrl(){try{return metadata.assetUrl(rawRoot,metadata.icon);}catch(IOException error){return "";}}
     String sourcePublisher(){return metadata.publisher.isEmpty()?ownerLogin():metadata.publisher;}
@@ -194,8 +197,11 @@ final class MarketRepositoryClient {
   }
 
   Document load(String raw,boolean force)throws Exception{
+    return load(raw,force,false);
+  }
+  Document load(String raw,boolean force,boolean includeReadme)throws Exception{
     String url=MarketRepository.canonicalUrl(raw);Object lock=repositoryLocks.computeIfAbsent(url,key->new Object());
-    synchronized(lock){return loadRepository(url,force);}
+    synchronized(lock){return fetch(url,force,includeReadme);}
   }
   /**
    * Metadata-only preview of one repository: the files a market row needs, and nothing else.
@@ -280,9 +286,10 @@ final class MarketRepositoryClient {
    * document. Neither an unchanged version nor a metadata-only preview re-downloads
    * {@code sources.lzp} for a version whose sources are already decoded.
    */
-  private Document fetch(String url,boolean force)throws Exception{
+  private Document fetch(String url,boolean force,boolean includeReadme)throws Exception{
     Document old=cached(url);
     if(old!=null&&old.sourcesLoaded&&!force&&System.currentTimeMillis()-old.checkedAt<60*60*1000L){
+      if(!includeReadme)return old;
       Document session=sessionReadmes.get(url);
       if(session!=null&&session.sourcesLoaded)return session;
       String readme=new String(transport.get(freshUrl(old.rawRoot+old.metadata.readme),README_LIMIT),StandardCharsets.UTF_8);
@@ -305,20 +312,22 @@ final class MarketRepositoryClient {
     if(!sourcesLoaded){
       String sourcesUrl=force?freshUrl(root+metadata.sources):root+metadata.sources;
       sourceJson=new String(MarketSourceCodec.decode(transport.get(sourcesUrl,ENCRYPTED_LIMIT)),StandardCharsets.UTF_8);
-      LanzouCore.parseSourceDocument(sourceJson);
       sourcesLoaded=true;
     }
-    if(!readmeLoaded)readme=new String(transport.get(freshUrl(root+metadata.readme),README_LIMIT),StandardCharsets.UTF_8);
+    if(includeReadme&&!readmeLoaded)readme=new String(transport.get(freshUrl(root+metadata.readme),README_LIMIT),StandardCharsets.UTF_8);
     Document result=new Document(url,root,avatarUrl(identity),metadata,sourceJson,readme,sourcesLoaded,System.currentTimeMillis());
-    save(result);sessionReadmes.put(url,result);return result;
+    if(old!=null&&sourceJson==old.sourceJson)result.parsedSources=old.parsed();
+    else result.parsed();
+    save(result);
+    if(includeReadme)sessionReadmes.put(url,result);
+    else sessionReadmes.remove(url);
+    return result;
   }
   /** True when the freshly read metadata describes a version above the cached snapshot. */
   private static boolean upstreamAhead(MarketRepository fresh,MarketRepository cached)throws Exception{
     return !fresh.versionMode.equals(cached.versionMode)||MarketRepository.compareVersions(fresh.versionMode,fresh.version,cached.version)>0;
   }
-  private Document loadRepository(String raw,boolean force)throws Exception{
-    return fetch(MarketRepository.canonicalUrl(raw),force);
-  }
+
   /**
    * The published root of a repository. GitHub serves raw files through the {@code HEAD}
    * ref, which resolves the default branch, so a preview needs no REST API call.

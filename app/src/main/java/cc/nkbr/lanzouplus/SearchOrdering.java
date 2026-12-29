@@ -104,6 +104,61 @@ final class SearchOrdering {
     }
   }
 
+  enum Mode {
+    SMART, NEWEST, OLDEST, VERSION, LARGEST, SMALLEST, NAME_ASC, NAME_DESC
+  }
+
+  private static final class SortValue {
+    final String title, url;
+    final long number;
+    final Version version;
+
+    SortValue(Models.Item item, Mode mode, long now, java.util.function.ToLongFunction<String> bytes) {
+      title = item.title;
+      url = item.url;
+      VersionMatch match = mode == Mode.VERSION ? versionMatch(title) : null;
+      version = match == null ? null : match.version;
+      switch (mode) {
+        case LARGEST: case SMALLEST:
+          number = item.folder || item.size == null || item.size.trim().isEmpty()
+              || !Character.isDigit(item.size.trim().charAt(0)) ? -1 : bytes.applyAsLong(item.size);
+          break;
+        case NAME_ASC: case NAME_DESC:
+          number = 0;
+          break;
+        default:
+          long time = parseTime(item.time, now);
+          number = time == 0 ? -1 : time;
+      }
+    }
+
+    int compare(SortValue other, Mode mode) {
+      if (mode == Mode.VERSION) {
+        if (version == null && other.version != null) return 1;
+        if (version != null && other.version == null) return -1;
+        if (version != null) {
+          int order = other.version.compareTo(version);
+          if (order != 0) return order;
+        }
+      }
+      if (number != other.number) {
+        if (number < 0 || other.number < 0) return number < 0 ? 1 : -1;
+        return mode == Mode.OLDEST || mode == Mode.SMALLEST
+            ? Long.compare(number, other.number) : Long.compare(other.number, number);
+      }
+      int name = mode == Mode.NAME_DESC ? other.title.compareToIgnoreCase(title)
+          : title.compareToIgnoreCase(other.title);
+      return name != 0 ? name : url.compareTo(other.url);
+    }
+  }
+
+  static void sortExplicit(java.util.List<Models.Item> items, Mode mode, long now,
+      java.util.function.ToLongFunction<String> bytes) {
+    IdentityHashMap<Models.Item, SortValue> values = new IdentityHashMap<>(items.size());
+    for (Models.Item item : items) values.put(item, new SortValue(item, mode, now, bytes));
+    items.sort((a,b) -> values.get(a).compare(values.get(b), mode));
+  }
+
   static Key keyOf(Models.Item item, long nowMillis) {
     if (item == null) return new Key(null, 0L, "");
     VersionMatch match = versionMatch(item.title);

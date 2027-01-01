@@ -302,12 +302,25 @@ abstract class LanzouNetworkEngine {
 
 
   static byte pageTemplate(String html){String value=html==null?"":html.toLowerCase(Locale.ROOT);boolean minimal=value.contains("/assets/share/folder2.css")&&(value.contains("/assets/share/folder3.css")||value.contains("/assets/share/folder4.css"))&&value.contains("user-top")&&value.contains("fileview");if(minimal)return TEMPLATE_MINIMAL;boolean hasInfo=value.contains("id=\"info\"")||value.contains("id='info'");boolean classic=value.contains("/assets/img/t0.css")&&(value.contains("/assets/share/folder6.css")||value.contains("/assets/share/folder8.css")||value.contains("/assets/share/folder9.css"))&&hasInfo;return classic?TEMPLATE_CLASSIC:TEMPLATE_UNKNOWN;}
-  static String searchEndpoint(DirectLink page){return sameOriginEndpoint(page,cap(page.html,"url\\s*:\\s*['\"]([^'\"]*/search/s\\.php\\?file=\\d+[^'\"]*)['\"]"),"/search/s.php");}
+  static String searchEndpoint(DirectLink page){return trustedShareEndpoint(page,cap(page.html,"url\\s*:\\s*['\"]([^'\"]*/search/s\\.php\\?file=\\d+[^'\"]*)['\"]"),"/search/s.php");}
   static String searchSign(String html){return cap(html,"['\"]sign['\"]\\s*:\\s*['\"]([^'\"]+)['\"]");}
   static boolean hasSearchCapability(DirectLink page){return !searchEndpoint(page).isEmpty()&&!searchSign(page.html).isEmpty();}
         static boolean isWafChallengePage(String html){String value=html==null?"":html,lower=value.toLowerCase(Locale.ROOT);return lower.contains("aliyun_waf")||lower.contains("http_auto_ratelimit")||lower.contains("acw_sc__v2")||lower.contains("captchav2")||value.contains("请完成以下操作，验证您是真人")||lower.contains("verify that you are a real person")||lower.contains("nc_1_n1z")||lower.contains("nocaptcha")||lower.contains("slider")&&(lower.contains("captcha")||lower.contains("waf")||lower.contains("verify"))||acwCookie(value).length()==40;}
 
   static String sameOriginEndpoint(DirectLink page,String raw,String expectedPath){if(raw.isEmpty())return"";try{URL base=new URL(page.url),endpoint=new URL(base,raw);if(!base.getProtocol().equalsIgnoreCase(endpoint.getProtocol())||!base.getHost().equalsIgnoreCase(endpoint.getHost())||effectivePort(base)!=effectivePort(endpoint)||!endpoint.getPath().endsWith(expectedPath))return"";return endpoint.toString();}catch(Exception ignored){return"";}}
+  /**
+   * Lanzou's newer folder page moved its listing and search endpoints to apifile2.woozooo.com.
+   * Keep same-origin compatibility and allow only that exact HTTPS service for the two file APIs.
+   */
+  static String trustedShareEndpoint(DirectLink page,String raw,String expectedPath){
+    if(page==null||page.url==null||raw==null||raw.isEmpty())return"";
+    String same=sameOriginEndpoint(page,raw,expectedPath);if(!same.isEmpty())return same;
+    try{
+      URL endpoint=new URL(new URL(page.url),raw);
+      if(!"https".equalsIgnoreCase(endpoint.getProtocol())||endpoint.getUserInfo()!=null||!"apifile2.woozooo.com".equalsIgnoreCase(endpoint.getHost())||endpoint.getPort()!=-1||!expectedPath.equals(endpoint.getPath()))return"";
+      return endpoint.toString();
+    }catch(Exception ignored){return"";}
+  }
   static int effectivePort(URL url){return url.getPort()>=0?url.getPort():url.getDefaultPort();}
     static void requireLanzouPage(String value)throws IOException{try{URL url=new URL(value);String scheme=url.getProtocol();if((!scheme.equalsIgnoreCase("http")&&!scheme.equalsIgnoreCase("https"))||!LANZOU_HOST.matcher(url.getHost()).matches())throw new IOException("蓝奏目录跳转到了不受信任的地址");}catch(IOException error){throw error;}catch(Exception ignored){throw new IOException("蓝奏目录返回地址无效");}}
     static boolean isDirectoryOffShell(String html){String value=html==null?"":html.toLowerCase(Locale.ROOT).replace('\'', '"');return value.contains("class=\"off\"")&&value.contains("ufolder")&&value.contains("display:none")&&!value.contains("filemoreajax.php")&&!value.contains("foldermoreajax.php");}
@@ -725,7 +738,7 @@ abstract class LanzouNetworkEngine {
     Matcher fm=parsePattern("(?is)(?:function\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*\\([^)]*\\)\\s*\\{|([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*function\\s*\\([^)]*\\)\\s*\\{)[^{}]{0,400}?return\\s*['\"]([^'\"]+)['\"]").matcher(h);while(fm.find())vars.putIfAbsent(firstNonEmpty(fm.group(1),fm.group(2)),fm.group(3));
     String scope=ajaxDataScope(h,requestUrl);
     if(scope.isEmpty())scope=h;
-    String fields="(?:lx|uid|puid|rep|t|k|up|webfoldersign|ls|vip|pg|pwd|folder_id)";
+    String fields="(?:lx|fid|uid|puid|rep|t|k|up|webfoldersign|ls|vip|pg|pwd|folder_id)";
     collectFormFields(parsePattern("(?s)['\"]?("+fields+")['\"]?\\s*:\\s*(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z_$][A-Za-z0-9_$]*)\\s*(?:\\(\\s*\\))?|(-?[0-9]+))").matcher(scope),vars,out);
     return out;
   }
@@ -733,7 +746,7 @@ abstract class LanzouNetworkEngine {
   static String ajaxDataScope(String html,String requestUrl){
     String marker=ajaxEndpointTail(requestUrl);
     if(marker.isEmpty())return "";
-    Matcher urls=parsePattern("(?is)\\burl\\s*:\\s*(['\"])([^'\"]*(?:filemoreajax|foldermoreajax)\\.php\\?[^'\"]*)\\1").matcher(html);
+    Matcher urls=parsePattern("(?is)\\burl\\s*:\\s*(['\"])([^'\"]*(?:filemoreajax|foldermoreajax|ajaxfolder)\\.php\\?[^'\"]*)\\1").matcher(html);
     int start=-1;
     while(urls.find())if(marker.equals(ajaxEndpointTail(urls.group(2)))){start=urls.end();break;}
     if(start<0)return "";
@@ -746,9 +759,13 @@ abstract class LanzouNetworkEngine {
   }
   static String ajaxEndpointTail(String value){
     String text=value==null?"":value.trim();
-    int file=text.indexOf("filemoreajax.php"),folder=text.indexOf("foldermoreajax.php");
-    int at=file<0?folder:folder<0?file:Math.min(file,folder);
-    return at<0?"":text.substring(at);
+    int at=Integer.MAX_VALUE;
+    for(String suffix:new String[]{"filemoreajax.php","foldermoreajax.php","ajaxfolder.php"}){
+      int index=text.indexOf(suffix);
+      if(index>=0&&index<at)at=index;
+    }
+    if(at==Integer.MAX_VALUE)return"";
+    return text.substring(at);
   }
   static int matchingBrace(String value,int open){
     int depth=0;char quote=0;

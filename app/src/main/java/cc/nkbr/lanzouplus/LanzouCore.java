@@ -1335,7 +1335,8 @@ final class LanzouCore extends LanzouNetworkEngine {
     private static Exception preferredProbeError(List<Exception> errors){if(allShareCancelled(errors))return new ShareCancelledException();for(Exception error:errors)if(error instanceof UserVerificationRequiredException)return error;for(Exception error:errors)if(sourceTestError(error).contains("密码"))return error;return errors.isEmpty()?new IOException("单软件源暂不可用"):errors.get(errors.size()-1);}
 
 
-  static boolean isDirectorySharePage(String html){String value=html==null?"":html;return value.contains("filemoreajax.php")||!cap(value,"url\\s*:\\s*['\"]([^'\"]*filemoreajax\\.php\\?file=\\d+[^'\"]*)['\"]").isEmpty()||isHiddenDirectoryShareShell(value);}
+  static boolean isDirectorySharePage(String html){String value=html==null?"":html;return value.contains("filemoreajax.php")||!cap(value,"url\\s*:\\s*['\"]([^'\"]*filemoreajax\\.php\\?file=\\d+[^'\"]*)['\"]").isEmpty()||isAjaxFolderSharePage(value)||isHiddenDirectoryShareShell(value);}
+  private static boolean isAjaxFolderSharePage(String html){String value=html==null?"":html;return !cap(value,"url\\s*:\\s*['\"]([^'\"]*ajaxfolder\\.php\\?file=\\d+[^'\"]*)['\"]").isEmpty()&&value.contains("fileview");}
     private static boolean isHiddenDirectoryShareShell(String html){String value=html==null?"":html;return !hiddenDirectoryFileId(value).isEmpty()&&!isCancelledShareText(value);}
     private static String hiddenDirectoryFileId(String html){return cap(html==null?"":html,"(?is)>\\s*folder([0-9]{2,})ufolder[0-9A-Za-z_-]*ip");}
 
@@ -3569,8 +3570,9 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static void populateListingRequest(DirectLink session,String logicalUrl,String password,String hiddenFileId)throws Exception{
     String html=session.page==null||session.page.html==null?"":session.page.html;
     String explicitEndpoint=cap(html,"url\\s*:\\s*['\"]([^'\"]*filemoreajax\\.php\\?[^'\"]*)['\"]");
+    if(explicitEndpoint.isEmpty())explicitEndpoint=cap(html,"url\\s*:\\s*['\"]([^'\"]*ajaxfolder\\.php\\?[^'\"]*)['\"]");
     Map<String,String> pageForm=formValues(html,explicitEndpoint);
-    session.endpoint=sameOriginEndpoint(session.page,explicitEndpoint,"/filemoreajax.php");
+    session.endpoint=trustedShareEndpoint(session.page,explicitEndpoint,explicitEndpoint.contains("ajaxfolder.php")?"/ajaxfolder.php":"/filemoreajax.php");
     String pageFid=pageForm.getOrDefault("fid",""),pageUid=pageForm.getOrDefault("uid","");
     if(session.endpoint.isEmpty()&&!pageFid.isEmpty())session.endpoint=sameOriginEndpointAny(session.page,"/filemoreajax.php?file="+pageFid);
     if(session.endpoint.isEmpty()&&!pageUid.isEmpty())session.endpoint=sameOriginEndpointAny(session.page,"/filemoreajax.php?uid="+pageUid);
@@ -3579,12 +3581,12 @@ final class LanzouCore extends LanzouNetworkEngine {
     session.fid=cap(session.endpoint,"[?&]file=([^&#]+)");
     String uid=cap(session.endpoint,"[?&]uid=([^&#]+)");
     Map<String,String> form=new LinkedHashMap<>();
-    for(String key:new String[]{"lx","uid","puid","rep","t","k","up","webfoldersign","ls","vip","pg","pwd","folder_id"}){
+    for(String key:new String[]{"lx","fid","uid","puid","rep","t","k","up","webfoldersign","ls","vip","pg","pwd","folder_id"}){
       String value=pageForm.get(key);
       if(value!=null&&!value.isEmpty())form.put(key,value);
     }
     if(!uid.isEmpty())form.put("uid",uid);
-    form.put("fid",uid.isEmpty()?session.fid:"1");
+    form.put("fid",firstNonEmpty(form.get("fid"),uid.isEmpty()?session.fid:"1"));
     form.put("lx",firstNonEmpty(form.get("lx"),uid.isEmpty()?"2":"1"));
     form.put("rep",firstNonEmpty(form.get("rep"),"0"));
     if(hiddenFileId!=null&&!hiddenFileId.isEmpty())form.putIfAbsent("ls","1");
@@ -3933,6 +3935,18 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   private void prepareSearchReplay(Models.Item folder,int failedPage,BatchBudget budget,BooleanSupplier cancelled)throws Exception{invalidateBrowseSessions(folder.url,folder.password);SourceProfile profile=sourceProfile(folder.url);byte ua=firstCapableUaCandidate(UA_SCOPE_DIRECTORY_SEARCH,profile.directoryUa,profile.directorySeen,profile.directoryAvailable);awaitSearchDelay(profile.interval(ua,failedPage),budget,cancelled);}
   private void invalidateBrowseSessions(String url,String password){if(PROBE_EXACT_USER_AGENT.get()!=null)return;DirectLink target=parseFolderTarget(url);String pwd=password==null?"":password;for(Map.Entry<String,DirectLink> entry:new ArrayList<>(browseSessions.entrySet())){DirectLink session=entry.getValue();if(session==null||session.target==null||session.metadata==null)continue;if(session.target.rootUrl.equals(target.rootUrl)&&session.target.folderId.equals(target.folderId)&&pwd.equals(session.metadata.password))browseSessions.remove(entry.getKey(),session);}}
+  /** Reuses an already unlocked session across route/UA scopes so search does not reload the folder. */
+  private DirectLink cachedUnlockedBrowseSession(String url,String password){
+    if(PROBE_EXACT_USER_AGENT.get()!=null)return null;
+    DirectLink target=parseFolderTarget(url);String pwd=password==null?"":password;long now=System.currentTimeMillis();DirectLink publicSession=null;
+    for(DirectLink session:browseSessions.values()){
+      if(session==null||session.page==null||session.target==null||session.metadata==null)continue;
+      if(now-session.createdAt>=SESSION_TTL_MS||!session.target.rootUrl.equals(target.rootUrl)||!session.target.folderId.equals(target.folderId)||!pwd.equals(session.metadata.password))continue;
+      if(session.passwordUnlocked&&session.endpoint!=null&&!session.endpoint.isEmpty())return session;
+      if(publicSession==null&&!requiresSharePassword(session.page.html))publicSession=session;
+    }
+    return publicSession;
+  }
     private static boolean recoverableBrowseError(Exception error){return !(error instanceof ShareCancelledException)&&!(error instanceof UserVerificationRequiredException)&&(error instanceof RecoverableBrowseException||error instanceof IOException||error instanceof JSONException);}
 
   private static boolean isRecoverableBrowseMessage(String message){String value=message==null?"":message.trim();return value.isEmpty()||value.contains("稍后")||value.contains("重试")||value.contains("操作失败")||value.contains("请求过快")||value.contains("频率")||value.contains("验证");}
@@ -3943,7 +3957,7 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   private SearchApiPage searchApiUa(Models.Source source,String needle,BatchBudget budget,BooleanSupplier cancelled,byte ua,boolean force)throws Exception{
     int uaScope=pushUaScope(UA_SCOPE_API_SEARCH);
-    try{awaitSearchSlot(cancelled);String password=source.password==null?"":source.password;DirectLink session=browseSession(source.url,password,searchNetworkDeadline(budget),force,ua),page=session.page;checkSearchCancelled(cancelled);String endpoint=searchEndpoint(page),sign=searchSign(page.html);SearchApiPage out=new SearchApiPage();out.page=page;out.available=!endpoint.isEmpty()&&!sign.isEmpty();if(!out.available)return out;Map<String,String> form=new LinkedHashMap<>();form.put("wd",needle);form.put("sign",sign);if(!password.isEmpty())form.put("pwd",password);String api=new URL(new URL(page.url),endpoint).toString(),rateKey="search|"+origin(page.url)+'|'+cap(endpoint,"[?&]file=([^&#]+)");JSONObject data=postSearchPage(api,form,page,rateKey,searchNetworkDeadline(budget),cancelled,sourceProfile(source.url),ua);out.used=true;out.state=data.optInt("zt",-1);if(out.state==1){out.items=data.optJSONArray("item");if(out.items==null)out.items=data.optJSONArray("text");out.count=out.items==null?0:out.items.length();out.total=data.optInt("total",-1);}return out;}
+    try{awaitSearchSlot(cancelled);String password=source.password==null?"":source.password;long deadline=searchNetworkDeadline(budget);SourceProfile profile=sourceProfile(source.url);DirectLink session=force?null:cachedUnlockedBrowseSession(source.url,password);if(session==null)session=browseSession(source.url,password,deadline,force,ua);if(isAjaxFolderSharePage(session.page==null?"":session.page.html)&&!session.passwordUnlocked&&!password.isEmpty())session=unlockPasswordSession(session,password,deadline,profile,ua);DirectLink page=session.page;checkSearchCancelled(cancelled);String endpoint=searchEndpoint(page),sign=searchSign(page.html);SearchApiPage out=new SearchApiPage();out.page=page;out.available=!endpoint.isEmpty()&&!sign.isEmpty();if(!out.available)return out;Map<String,String> form=new LinkedHashMap<>();form.put("wd",needle);form.put("sign",sign);if(!password.isEmpty())form.put("pwd",password);String api=new URL(new URL(page.url),endpoint).toString(),rateKey="search|"+origin(page.url)+'|'+cap(endpoint,"[?&]file=([^&#]+)");JSONObject data=postSearchPage(api,form,page,rateKey,searchNetworkDeadline(budget),cancelled,profile,ua);out.used=true;out.state=data.optInt("zt",-1);if(out.state==1){out.items=data.optJSONArray("item");if(out.items==null)out.items=data.optJSONArray("text");out.count=out.items==null?0:out.items.length();out.total=data.optInt("total",-1);}return out;}
     finally{restoreUaScope(uaScope);}
   }
 

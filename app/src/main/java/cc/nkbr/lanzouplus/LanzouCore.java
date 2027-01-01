@@ -69,6 +69,8 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static final String WEB_SOURCE_META_PREFS="web-source-meta-v1";
     private static final String DIRECTORY_INDEX_PREFS="directory-index-v2",ROUTE_HINT_PREFS="route-hints-v1",PUBLISHER_AVATAR_PREFS="publisher-avatar-v3";
     private static final String SEARCH_INDEX_FILE="search-index-v1.json",SEARCH_INDEX_JOURNAL_FILE="search-index-v1.journal";
+    static final long SEARCH_INDEX_REUSE_MILLIS=30L*60L*1000L;
+    private static final String SEARCH_REGION_COVERAGE_KEY="coverage",SEARCH_REGION_COUNTS_KEY="counts";
           private static int adaptiveSearchIndexItems(){Runtime r=Runtime.getRuntime();long maxHeap=Math.max(1L,r.maxMemory()),used=Math.max(0L,r.totalMemory()-r.freeMemory()),available=Math.max(1L,maxHeap-used);long byHeap=maxHeap/16384L,byFree=available/4096L;return(int)Math.min(12000L,Math.max(1200L,Math.min(byHeap,byFree)));}
     private static final int COMPOSITE_ICON_ENRICH_MAX=512;
     private static int searchIndexFlushItems(){Runtime runtime=Runtime.getRuntime();long maxMiB=Math.max(64L,runtime.maxMemory()/(1024L*1024L));int processors=Math.max(1,runtime.availableProcessors());long adaptive=Math.max(512L,Math.min(8192L,maxMiB*processors/2L));return(int)adaptive;}
@@ -451,6 +453,10 @@ final class LanzouCore extends LanzouNetworkEngine {
   private volatile List<Models.Source> directoryIndexScope;
   private final Object directoryIndexScopeLock=new Object();
   private final ConcurrentHashMap<String,CachedDirectoryEntry> liveSearchBackfill=new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String,Integer> lastIndexedSourceCounts=new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String,Boolean> lastIndexedSourceComplete=new ConcurrentHashMap<>();
+  private volatile long searchIndexRetentionMillis=720L*60L*60L*1000L;
+  private final ExecutorService searchIndexWriter=Executors.newSingleThreadExecutor(r->{Thread thread=new Thread(()->{try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);}catch(Throwable ignored){}r.run();},"lanzou-search-index-writer");thread.setDaemon(true);return thread;});
     private static final Object DIRECTORY_INDEX_STATE_LOCK=new Object();
   private final java.util.concurrent.locks.ReentrantLock searchIndexFileLock=new java.util.concurrent.locks.ReentrantLock();
   private volatile List<SourceNameEntry> sourceNameIndex;
@@ -539,10 +545,12 @@ final class LanzouCore extends LanzouNetworkEngine {
   private static final class SearchApiPage{DirectLink page;JSONArray items;int state,count,total=-1;boolean available,used;}
   private static final class SourceSearchState{
     final Models.Source source;final Models.SourceMember hydrate;final List<Models.Item> local;final String needle,foldedNeedle,groupKey,displaySource;final LinkedHashMap<String,Models.Item> merged=new LinkedHashMap<>();final ArrayDeque<Models.Item> folders=new ArrayDeque<>();final Set<String> folderKeys=new HashSet<>(),pageFingerprints=new HashSet<>();final Set<Byte> directoryUaTried=new LinkedHashSet<>();
+    final Set<String> indexKeys=new HashSet<>();
     boolean remoteAvailable,remoteUsed,localEmitted,apiDone,apiProgressDone,apiQueued,apiInFlight,dirDone,dirProgressDone,dirFailed,dirQueued,dirInFlight,dirReady=true,replayed,wafRetried;volatile boolean active,terminal;int page=1,folderApiPage,firstApiFolderCount,rateLimitedRetries;byte directoryUa=UA_UNKNOWN;Models.Item folder;DirectLink directorySession;SourceProfile directoryProfile;ScheduledFuture<?> pageFuture;String failureReason="";
+    boolean indexReused,indexEligible,indexResetSubmitted,indexFinalized;volatile boolean indexWriteFailed;
     SourceSearchState(Models.Source source,String query,List<Models.Item> local){this(source,query,local,sourceId(source),source.title);}
     SourceSearchState(Models.Source source,String query,List<Models.Item> local,String group){this(source,query,local,group,source.title);}
-    SourceSearchState(Models.Source source,String query,List<Models.Item> local,String group,String displaySource){this.source=source;groupKey=group;this.displaySource=firstNonEmpty(displaySource,source.title);hydrate=null;this.local=local;needle=query==null?"":query.trim();foldedNeedle=needle.toLowerCase(Locale.ROOT);boolean composite=source.kind==Models.SOURCE_COMPOSITE;apiDone=composite||source.kind==Models.SOURCE_SINGLE||!source.searchable;if(source.kind==Models.SOURCE_SINGLE){dirDone=true;return;}if(composite){dirDone=true;return;}Models.Item root=new Models.Item();root.folder=true;root.title=source.title;root.url=root.shareUrl=source.url;root.password=source.password==null?"":source.password;root.source=this.displaySource;folders.add(root);folderKeys.add(searchFolderKey(root.url));}
+    SourceSearchState(Models.Source source,String query,List<Models.Item> local,String group,String displaySource){this.source=source;groupKey=group;this.displaySource=firstNonEmpty(displaySource,source.title);hydrate=null;this.local=new ArrayList<>(local==null?Collections.emptyList():local);needle=query==null?"":query.trim();foldedNeedle=needle.toLowerCase(Locale.ROOT);boolean composite=source.kind==Models.SOURCE_COMPOSITE;apiDone=composite||source.kind==Models.SOURCE_SINGLE||!source.searchable;if(source.kind==Models.SOURCE_SINGLE){dirDone=true;return;}if(composite){dirDone=true;return;}Models.Item root=new Models.Item();root.folder=true;root.title=source.title;root.url=root.shareUrl=source.url;root.password=source.password==null?"":source.password;root.source=this.displaySource;folders.add(root);folderKeys.add(searchFolderKey(root.url));}
     SourceSearchState(Models.Source owner,Models.SourceMember member,String query){source=owner;groupKey=sourceId(owner);displaySource=owner.title;hydrate=copyMember(member);Models.SourceMember cached=compositeMemberView(member);local=cached.title.isEmpty()?Collections.emptyList():Collections.singletonList(itemFromMember(cached,displaySource));needle=query==null?"":query.trim();foldedNeedle=foldSearchQuery(needle);apiDone=false;dirDone=true;}
   }
   private static String foldSearchQuery(String value){return value.toLowerCase(Locale.ROOT);}
@@ -748,13 +756,15 @@ final class LanzouCore extends LanzouNetworkEngine {
   /** Lightweight source-session scheduler; only actual HTTP work reaches searchPool. */
   private final class SearchCoordinator implements ConnectionTracker{
         final List<SourceSearchState> states;final LinkedHashMap<String,List<SourceSearchState>> groups=new LinkedHashMap<>();final ArrayDeque<String> waitingGroups=new ArrayDeque<>();final ArrayDeque<SourceSearchState> apiReady=new ArrayDeque<>(),directoryReady=new ArrayDeque<>();final Map<String,Integer> remaining=new HashMap<>();final Set<String> activeGroups=new HashSet<>(),failedGroups=new HashSet<>();final Map<String,ScheduledFuture<?>> rotations=new HashMap<>();ScheduledFuture<?> explorationFuture;final List<Models.Item> out;final Set<String> seen;final Models.SearchOptions options;final Models.Progress progress;final int total,totalWork,matchedCompositeLeafCount;final java.util.concurrent.atomic.AtomicInteger done=new java.util.concurrent.atomic.AtomicInteger(),workDone=new java.util.concurrent.atomic.AtomicInteger(),found=new java.util.concurrent.atomic.AtomicInteger(),pagesSeen=new java.util.concurrent.atomic.AtomicInteger();
-    final Set<Future<?>> httpFutures=Collections.newSetFromMap(new IdentityHashMap<>());final Set<HttpURLConnection> openConnections=Collections.newSetFromMap(new IdentityHashMap<>());final Object resultLock;
+    final Set<Future<?>> httpFutures=Collections.newSetFromMap(new IdentityHashMap<>());final Set<HttpURLConnection> openConnections=Collections.newSetFromMap(new IdentityHashMap<>());final List<Future<?>> indexWrites=new ArrayList<>();final Object resultLock;
                         int active,runningHttp,apiBurst;volatile boolean paused,cancelled;
     SearchCoordinator(List<SourceSearchState> states,List<Models.Item> out,Set<String> seen,Object resultLock,Models.SearchOptions options,Models.Progress progress){this.states=states;this.out=out;this.seen=seen;this.resultLock=resultLock;this.options=options;this.progress=progress;int matched=0;for(SourceSearchState state:states){if(options.indexOnly()){state.apiDone=true;state.dirDone=true;state.folders.clear();}else if(state.hydrate!=null){if(!compositeMemberHydrationEnabled(options)){state.apiDone=true;state.dirDone=true;}}else{if(!options.directoryEnabled()&&state.source.kind!=Models.SOURCE_COMPOSITE){state.dirDone=true;state.folders.clear();}if(!options.apiEnabled())state.apiDone=true;}groups.computeIfAbsent(state.groupKey,key->new ArrayList<>()).add(state);if(state.hydrate!=null&&!state.apiDone)matched++;}for(Map.Entry<String,List<SourceSearchState>> entry:groups.entrySet()){waitingGroups.addLast(entry.getKey());remaining.put(entry.getKey(),entry.getValue().size());}total=groups.size();int work=0;for(SourceSearchState state:states){state.apiProgressDone=state.apiDone;state.dirProgressDone=state.dirDone;if(!state.apiDone)work++;if(!state.dirDone)work++;}totalWork=work;matchedCompositeLeafCount=matched;}
     List<Models.Item> run()throws InterruptedException{
       boolean interrupted=false;
       try{synchronized(this){if(progress!=null)progress.onWorkProgress(0,totalWork);refillActiveLocked();pumpNetworkLocked();scheduleExplorationLocked();}while(true){if(isSearchCancelled(progress)){synchronized(this){cancelLocked();}break;}if(progress!=null){synchronized(this){if(cancelled||done.get()>=total)break;paused=true;}boolean resume;try{resume=progress.awaitIfPaused();}catch(RuntimeException ignored){resume=false;}synchronized(this){paused=false;if(!resume){cancelLocked();break;}refillActiveLocked();pumpNetworkLocked();}}synchronized(this){if(cancelled||done.get()>=total)break;/* Short poll: a completed request hands its slot to the next queued job within 25 ms. */wait(25L);pumpNetworkLocked();}}}catch(InterruptedException error){interrupted=true;synchronized(this){cancelLocked();}}
       synchronized(this){cancelTimersLocked();while(!cancelled&&runningHttp>0&&!isSearchCancelled(progress)){try{wait(50L);}catch(InterruptedException error){interrupted=true;cancelLocked();break;}}if(!cancelled&&isSearchCancelled(progress))cancelLocked();}
+      List<Future<?>> writes;synchronized(this){writes=new ArrayList<>(indexWrites);}
+      for(Future<?> write:writes){try{write.get();}catch(InterruptedException error){interrupted=true;Thread.currentThread().interrupt();break;}catch(Exception ignored){}}
       if(interrupted)throw new InterruptedException();synchronized(resultLock){return new ArrayList<>(out);}
     }
         private boolean stopped(SourceSearchState state){return cancelled||closed.get()||!state.active||isSearchCancelled(progress);}
@@ -801,11 +811,12 @@ final class LanzouCore extends LanzouNetworkEngine {
         private void scheduleExplorationLocked(){if(explorationFuture!=null||cancelled||paused||waitingGroups.isEmpty()||done.get()>0||pagesSeen.get()>0)return;int processors=Math.max(1,Runtime.getRuntime().availableProcessors());long probe=Math.max(1L,directoryProbeTimeoutMillis());long delay=Math.max(40L,(long)Math.ceil(probe/Math.max(2d,Math.sqrt((double)processors)+1d)));explorationFuture=searchScheduler.schedule(()->{synchronized(SearchCoordinator.this){explorationFuture=null;if(cancelled||paused||done.get()>=total)return;refillActiveLocked();pumpNetworkLocked();if(done.get()==0&&pagesSeen.get()==0&&!waitingGroups.isEmpty())scheduleExplorationLocked();notifyAll();}},delay,TimeUnit.MILLISECONDS);}
     private void scheduleRotationLocked(String key){if(options.sourceSwitchDelayMillis<=0||rotations.containsKey(key)||waitingGroups.isEmpty())return;rotations.put(key,searchScheduler.schedule(()->rotateSourceLocked(key),options.sourceSwitchDelayMillis,TimeUnit.MILLISECONDS));}
     private void rotateSourceLocked(String key){synchronized(this){rotations.remove(key);if(cancelled||paused||!activeGroups.contains(key)||remaining.getOrDefault(key,0)<=0){if(paused&&activeGroups.contains(key))scheduleRotationLocked(key);return;}if(waitingGroups.isEmpty()){scheduleRotationLocked(key);return;}List<SourceSearchState> members=groups.get(key);if(members!=null)for(SourceSearchState state:members)if(!state.terminal){apiReady.remove(state);directoryReady.remove(state);state.apiQueued=state.dirQueued=false;state.active=false;}activeGroups.remove(key);active--;waitingGroups.addLast(key);refillActiveLocked();publishActivityLocked(members==null||members.isEmpty()?"":members.get(0).source.title);pumpNetworkLocked();notifyAll();}}
-    private void finishSourceLocked(SourceSearchState state,boolean failed){if(state.terminal||!state.dirDone||!state.apiDone)return;state.terminal=true;state.active=false;cancelPageTimerLocked(state);if(failed||state.dirFailed)failedGroups.add(state.groupKey);int left=remaining.compute(state.groupKey,(key,value)->Math.max(0,(value==null?1:value)-1));if(left>0)return;ScheduledFuture<?> rotation=rotations.remove(state.groupKey);if(rotation!=null)rotation.cancel(false);if(activeGroups.remove(state.groupKey))active--;int value=done.incrementAndGet();if(progress!=null)synchronized(progress){if(failedGroups.contains(state.groupKey))progress.onFailure(state.groupKey,state.source.title,state.failureReason);else if(options.untilLastPage&&options.maxPages==0&&!options.apiOnly()&&!options.indexOnly())progress.onIndexSource(state.groupKey,state.source.title);progress.onProgress(value,total,found.get(),state.source.title);}refillActiveLocked();publishActivityLocked(state.source.title);}
+    private void finishSourceLocked(SourceSearchState state,boolean failed){if(state.dirDone&&!state.dirFailed&&!state.indexReused&&state.indexEligible&&!state.indexFinalized){state.indexFinalized=true;enqueueSearchIndexFinalizeLocked(state);}if(state.terminal||!state.dirDone||!state.apiDone)return;state.terminal=true;state.active=false;cancelPageTimerLocked(state);if(failed||state.dirFailed)failedGroups.add(state.groupKey);int left=remaining.compute(state.groupKey,(key,value)->Math.max(0,(value==null?1:value)-1));if(left>0)return;ScheduledFuture<?> rotation=rotations.remove(state.groupKey);if(rotation!=null)rotation.cancel(false);if(activeGroups.remove(state.groupKey))active--;int value=done.incrementAndGet();if(progress!=null)synchronized(progress){if(failedGroups.contains(state.groupKey))progress.onFailure(state.groupKey,state.source.title,state.failureReason);progress.onProgress(value,total,found.get(),state.source.title);}refillActiveLocked();publishActivityLocked(state.source.title);}
         private void publishActivityLocked(String current){if(progress!=null)synchronized(progress){if(!cancelled)progress.onActivity(runningHttp,total,current);}}
     private void publishWorkProgressLocked(SourceSearchState state){int added=0;if(state.apiDone&&!state.apiProgressDone){state.apiProgressDone=true;added++;}if(state.dirDone&&!state.dirProgressDone){state.dirProgressDone=true;added++;}if(added<=0)return;int value=workDone.addAndGet(added);if(progress!=null)synchronized(progress){if(!cancelled)progress.onWorkProgress(value,totalWork);}}
         private void stampSource(SourceSearchState state,List<Models.Item> items){if(items==null)return;for(Models.Item item:items){item.source=firstNonEmpty(item.source,state.displaySource);item.sourceId=state.groupKey;}}
-    private void publishIndexBatch(SourceSearchState state,List<Models.Item> items){if(progress==null||items==null||items.isEmpty()||cancelled)return;List<Models.Item> page=new ArrayList<>(items.size());for(Models.Item raw:items){Models.Item item=copyItem(raw);inherit(item,state.folder);item.source=firstNonEmpty(item.source,state.displaySource);item.sourceId=state.groupKey;page.add(item);}synchronized(progress){if(!cancelled)progress.onIndexBatch(Collections.unmodifiableList(page));}}
+    private void publishIndexBatch(SourceSearchState state,List<Models.Item> items){if(items==null||items.isEmpty()||cancelled||state.indexReused||!state.indexEligible)return;List<Models.Item> page=new ArrayList<>(items.size());String indexSourceId=sourceId(state.source);for(Models.Item raw:items){Models.Item item=copyItem(raw);inherit(item,state.folder);item.source=firstNonEmpty(state.source.title,state.displaySource);item.sourceId=indexSourceId;if(item.description==null||item.description.isEmpty())item.description=firstNonEmpty(item.title,state.source.title);if(state.indexKeys.add(indexedMatchKey(item)))page.add(item);}if(page.isEmpty())return;if(!state.indexResetSubmitted){state.indexResetSubmitted=true;indexWrites.add(searchIndexWriter.submit(()->{if(!resetSearchIndexSourceForSearch(state.source))state.indexWriteFailed=true;}));}indexWrites.add(searchIndexWriter.submit(()->writeSearchIndexPage(state,page)));}
+    private void enqueueSearchIndexFinalizeLocked(SourceSearchState state){if(!state.indexResetSubmitted){state.indexResetSubmitted=true;indexWrites.add(searchIndexWriter.submit(()->{if(!resetSearchIndexSourceForSearch(state.source))state.indexWriteFailed=true;}));}final int itemCount=state.indexKeys.size();indexWrites.add(searchIndexWriter.submit(()->{if(state.indexWriteFailed)return;try{markSearchSourceIndexFresh(state.source,options.recursiveFolders,itemCount);if(progress!=null)synchronized(progress){if(!cancelled)progress.onIndexSource(sourceId(state.source),state.source.title);}}catch(Throwable error){state.indexWriteFailed=true;removeSearchIndexCoverage(state.source);}}));}
 
     private void publishBatch(SourceSearchState state,List<Models.Item> items){if(items==null||items.isEmpty()||cancelled)return;stampSource(state,items);List<Models.Item> fresh;synchronized(resultLock){if(cancelled)return;fresh=addFresh(items,seen,out,found);}if(progress!=null&&!fresh.isEmpty())synchronized(progress){if(cancelled)return;progress.onBatch(Collections.unmodifiableList(fresh));progress.onProgress(done.get(),total,found.get(),state.source.title);}}
     private void publishUpdate(Models.Item item){if(cancelled)return;synchronized(resultLock){if(cancelled)return;for(int i=0;i<out.size();i++)if(out.get(i).url.equals(item.url)){out.set(i,item);break;}}if(progress!=null)synchronized(progress){if(!cancelled)progress.onItemUpdated(item);}}
@@ -2382,11 +2393,12 @@ final class LanzouCore extends LanzouNetworkEngine {
   void setIndexPauseSupplier(BooleanSupplier supplier){indexPauseSupplier=supplier;}
     int clearDirectoryCache(){int removed=0;File[] files=context.getCacheDir().listFiles((directory,name)->(name.startsWith("folder-v3-")||name.startsWith("folder-meta-v1-"))&&name.endsWith(".json"));if(files!=null)for(File file:files)if(file.delete())removed++;synchronized(directorySearchIndexLock){directoryCacheRevision.incrementAndGet();directorySearchIndex=null;}return removed;}
   void cancelBackgroundIndex(){synchronized(DIRECTORY_INDEX_STATE_LOCK){indexCancelled.set(true);indexCursor=null;}}
-  void close(){cancelBackgroundIndex();searchScheduler.shutdownNow();searchPool.shutdownNow();backgroundPool.shutdownNow();}
+  void close(){cancelBackgroundIndex();searchIndexWriter.shutdownNow();searchScheduler.shutdownNow();searchPool.shutdownNow();backgroundPool.shutdownNow();}
+  void setSearchIndexRetentionMillis(long retentionMillis){searchIndexRetentionMillis=Math.max(0L,retentionMillis);}
     private void resetSearchIndexStorage(SharedPreferences state)throws IOException{resetSearchIndexStorage(state,null);}
     private void resetSearchIndexStorage(SharedPreferences state,List<Models.Source> scope)throws IOException{
       if(scope!=null){resetSearchIndexStorageForScope(state,scope);return;}
-      searchIndexFileLock.lock();try{File file=new File(context.getFilesDir(),SEARCH_INDEX_FILE),journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);if(file.isFile()&&!file.delete())writeAtomic(file,new JSONObject().put("items",new JSONObject()).put("updatedAt",System.currentTimeMillis()).toString());if(journal.isFile()&&!journal.delete())new FileOutputStream(journal,false).close();liveSearchBackfill.clear();searchBackfillIndex=null;clearDirectoryCache();persistIndexState(state,new JSONObject(),0,directoryIndexWorkSources().size(),"",0L);}catch(Exception error){throw error instanceof IOException?(IOException)error:new IOException(error);}finally{searchIndexFileLock.unlock();}
+      searchIndexFileLock.lock();try{File file=new File(context.getFilesDir(),SEARCH_INDEX_FILE),journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);if(file.isFile()&&!file.delete())writeAtomic(file,new JSONObject().put("items",new JSONObject()).put("updatedAt",System.currentTimeMillis()).toString());if(journal.isFile()&&!journal.delete())new FileOutputStream(journal,false).close();liveSearchBackfill.clear();searchBackfillIndex=null;clearDirectoryCache();persistIndexState(state,new JSONObject(),0,directoryIndexWorkSources().size(),"",0L);state.edit().putString(SEARCH_REGION_COVERAGE_KEY,"{}").putString(SEARCH_REGION_COUNTS_KEY,"{}").apply();}catch(Exception error){throw error instanceof IOException?(IOException)error:new IOException(error);}finally{searchIndexFileLock.unlock();}
     }
 
     /**
@@ -2412,9 +2424,45 @@ final class LanzouCore extends LanzouNetworkEngine {
       searchBackfillIndex=null;
       synchronized(directorySearchIndexLock){directoryCacheRevision.incrementAndGet();directorySearchIndex=null;}
       synchronized(DIRECTORY_INDEX_STATE_LOCK){
-        JSONObject regions=indexRegions(state);for(Models.Source source:scope)regions.remove(indexRegionKey(source));
-        state.edit().putString("regions",regions.toString()).putInt("done",0).putInt("total",scope.size()).putString("current_source","").putLong("updated_at",state.getLong("updated_at",0)).apply();
+        JSONObject regions=indexRegions(state),coverage=indexCoverage(state),counts=indexCounts(state);for(Models.Source source:scope){String key=indexRegionKey(source);regions.remove(key);coverage.remove(key);counts.remove(key);}
+        state.edit().putString("regions",regions.toString()).putString(SEARCH_REGION_COVERAGE_KEY,coverage.toString()).putString(SEARCH_REGION_COUNTS_KEY,counts.toString()).putInt("done",0).putInt("total",scope.size()).putString("current_source","").putLong("updated_at",state.getLong("updated_at",0)).apply();
       }
+    }
+
+    private boolean resetSearchIndexSourceForSearch(Models.Source source){
+      return resetSearchIndexSourceForSearch(source,true);
+    }
+
+    private boolean resetSearchIndexSourceForSearch(Models.Source source,boolean removeCoverage){
+      if(!directoryCachingEnabled||source==null)return true;
+      String id=sourceId(source);if(id.isEmpty())return true;
+      liveSearchBackfill.entrySet().removeIf(entry->id.equals(entry.getValue().sourceId));
+      searchIndexFileLock.lock();
+      try{
+        File journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);
+        if(journal.length()>SEARCH_INDEX_JOURNAL_MAX_BYTES)compactSearchIndexJournal();
+        try(Writer writer=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(journal,true),StandardCharsets.UTF_8),4096)){
+          writer.write(new JSONObject().put("resetSourceId",id).put("at",System.currentTimeMillis()).toString());
+          writer.write(10);
+        }
+        DirectorySearchIndex cached=searchBackfillIndex;
+        if(cached!=null){
+          List<CachedDirectoryEntry> kept=new ArrayList<>(cached.entries.size());
+          for(CachedDirectoryEntry entry:cached.entries)if(!id.equals(entry.sourceId))kept.add(entry);
+          File file=new File(context.getFilesDir(),SEARCH_INDEX_FILE);
+          long revision=file.lastModified()+file.length()+journal.lastModified()+journal.length();
+          searchBackfillIndex=new DirectorySearchIndex(revision,Collections.unmodifiableList(kept));
+        }else searchBackfillIndex=null;
+        if(removeCoverage)removeSearchIndexCoverage(source);
+        return true;
+      }catch(Exception ignored){return false;}finally{searchIndexFileLock.unlock();}
+    }
+
+    private void writeSearchIndexPage(SourceSearchState state,List<Models.Item> items){
+      if(items==null||items.isEmpty())return;
+      long retention=searchIndexRetentionMillis;
+      if(!appendSearchIndexJournal(items,retention)){state.indexWriteFailed=true;return;}
+      recordSearchResultsInMemory(items,retention);
     }
 
     private void deleteFolderCacheFor(Models.Source source){
@@ -2739,12 +2787,19 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   /** Snapshot only when the user enabled the selected candidate and its file has been loaded. */
   private DirectorySearchIndex staticIndexForSearch(){
+    return staticIndexForSearch(true);
+  }
+  private DirectorySearchIndex staticIndexForSearchReady(){
+    return staticIndexForSearch(false);
+  }
+  private DirectorySearchIndex staticIndexForSearch(boolean waitForLoad){
     if(!staticIndexOn)return null;
     String id=staticIndexSelectedId;
     if(id.isEmpty())return null;
     DirectorySearchIndex snapshot=staticIndexSnapshot;
     if(snapshot!=null&&id.equals(staticIndexSnapshotId))return snapshot;
     if(!staticIndexErrorMessage.isEmpty()&&id.equals(staticIndexFailedId))return null;
+    if(!waitForLoad)return null;
     long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(20L);
     synchronized(staticIndexMonitor){
       for(;;){
@@ -2761,7 +2816,7 @@ final class LanzouCore extends LanzouNetworkEngine {
   }
 
   private void mergeStaticIndexMatches(LinkedHashMap<String,Models.Item> matches,String query,boolean fuzzy,boolean indexHit,Set<String> delivered){
-    DirectorySearchIndex statics=staticIndexForSearch();
+    DirectorySearchIndex statics=staticIndexForSearchReady();
     if(statics==null)return;
     try{mergeCachedIndexMatches(matches,cachedMatchesFromIndex(query,null,statics,fuzzy,indexHit,delivered));}catch(Exception ignored){}
   }
@@ -2797,11 +2852,25 @@ final class LanzouCore extends LanzouNetworkEngine {
   }
   /** Accepts the current object map and the array/entries shapes written by older builds. */
   private static void collectDurableIndexEntries(Object parsed,long now,int limit,LinkedHashMap<String,CachedDirectoryEntry> entries){
-    if(parsed==null||entries.size()>=limit)return;
+    if(parsed==null)return;
+    if(parsed instanceof JSONObject){
+      JSONObject object=(JSONObject)parsed;
+      String reset=object.optString("resetSourceId","");
+      if(!reset.isEmpty()){
+        Iterator<Map.Entry<String,CachedDirectoryEntry>> it=entries.entrySet().iterator();
+        while(it.hasNext())if(reset.equals(it.next().getValue().sourceId))it.remove();
+        return;
+      }
+    }
+    if(entries.size()>=limit)return;
     Object rows=parsed instanceof JSONObject?((JSONObject)parsed).opt("items"):parsed;
     if(rows==null||rows==JSONObject.NULL)rows=parsed;
     if(rows instanceof JSONObject){
       JSONObject values=(JSONObject)rows;
+      if(values.has("url")||values.has("share")||values.has("title")){
+        addDurableIndexEntry(values,now,entries);
+        return;
+      }
       for(Iterator<String> keys=values.keys();keys.hasNext();){
         if(entries.size()>=limit)break;
         addDurableIndexEntry(values.opt(keys.next()),now,entries);
@@ -2823,8 +2892,8 @@ final class LanzouCore extends LanzouNetworkEngine {
     String sourceId=firstNonEmpty(item.sourceId,value.optString("sourceId"));
     entries.put(indexedMatchKey(item),new CachedDirectoryEntry(item,sourceId,0,0,value.optString("path",item.title),value.optLong("expiresAt")));
   }
-  private void mergeJournalIntoWarmIndex(long now,long expiresAt,List<Models.Item> items){DirectorySearchIndex cached=searchBackfillIndex;if(cached==null)return;File file=new File(context.getFilesDir(),SEARCH_INDEX_FILE),journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);long revision=file.lastModified()+file.length()+journal.lastModified()+journal.length();LinkedHashMap<String,CachedDirectoryEntry> merged=new LinkedHashMap<>();for(CachedDirectoryEntry entry:cached.entries)if(entry.expiresAt>=now)merged.putIfAbsent(indexedMatchKey(entry.item),entry);for(Models.Item raw:items){if(raw==null)continue;String key=firstNonEmpty(raw.url,raw.shareUrl);if(key.isEmpty())continue;Models.Item item=copyItem(raw);merged.put(key,new CachedDirectoryEntry(item,firstNonEmpty(item.sourceId,item.source),0,0,firstNonEmpty(item.description,item.title),expiresAt));}trimIndexEntries(merged,adaptiveSearchIndexItems());searchBackfillIndex=new DirectorySearchIndex(revision,Collections.unmodifiableList(new ArrayList<>(merged.values())));}
-  private void appendSearchIndexJournal(List<Models.Item> items,long retentionMillis){if(items==null||items.isEmpty())return;Runtime rt=Runtime.getRuntime();if(rt.totalMemory()-rt.freeMemory()>rt.maxMemory()*4L/5L)return;long now=System.currentTimeMillis(),ttl=retentionMillis<=0?Long.MAX_VALUE:Math.max(60000L,retentionMillis),expiresAt=ttl==Long.MAX_VALUE?Long.MAX_VALUE:now+ttl;File journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);if(journal.length()>SEARCH_INDEX_JOURNAL_MAX_BYTES)compactSearchIndexJournal();int written=0;searchIndexFileLock.lock();try(Writer writer=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(journal,true),StandardCharsets.UTF_8),16384)){for(Models.Item item:items){if(written>=SEARCH_INDEX_JOURNAL_MAX_LINES)break;String key=firstNonEmpty(item.url,item.shareUrl);if(key.isEmpty())continue;JSONObject value=itemToIndexJson(item);value.put("expiresAt",expiresAt);writer.write(value.toString());writer.write(10);written++;}}catch(Exception ignored){}finally{searchIndexFileLock.unlock();}mergeJournalIntoWarmIndex(now,expiresAt,items.size()>SEARCH_INDEX_JOURNAL_MAX_LINES?new ArrayList<>(items.subList(0,SEARCH_INDEX_JOURNAL_MAX_LINES)):items);}
+  private void mergeJournalIntoWarmIndex(long now,long expiresAt,List<Models.Item> items){DirectorySearchIndex cached=searchBackfillIndex;if(cached==null)return;File file=new File(context.getFilesDir(),SEARCH_INDEX_FILE),journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);long revision=file.lastModified()+file.length()+journal.lastModified()+journal.length();LinkedHashMap<String,CachedDirectoryEntry> merged=new LinkedHashMap<>();for(CachedDirectoryEntry entry:cached.entries)if(entry.expiresAt>=now)merged.putIfAbsent(indexedMatchKey(entry.item),entry);for(Models.Item raw:items){if(raw==null)continue;String key=firstNonEmpty(raw.url,raw.shareUrl);if(key.isEmpty())continue;Models.Item item=copyItem(raw);merged.put(key,new CachedDirectoryEntry(item,firstNonEmpty(item.sourceId,item.source),0,0,firstNonEmpty(item.description,item.title),expiresAt));}trimIndexEntries(merged,adaptiveSearchIndexItems());if(searchBackfillIndex==cached)searchBackfillIndex=new DirectorySearchIndex(revision,Collections.unmodifiableList(new ArrayList<>(merged.values())));}
+  private boolean appendSearchIndexJournal(List<Models.Item> items,long retentionMillis){if(items==null||items.isEmpty())return true;long now=System.currentTimeMillis(),ttl=retentionMillis<=0?Long.MAX_VALUE:Math.max(60000L,retentionMillis),expiresAt=ttl==Long.MAX_VALUE?Long.MAX_VALUE:now+ttl;File journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);List<Models.Item> writtenItems=new ArrayList<>(items.size());searchIndexFileLock.lock();try{for(int start=0;start<items.size();start+=SEARCH_INDEX_JOURNAL_MAX_LINES){if(journal.length()>SEARCH_INDEX_JOURNAL_MAX_BYTES)compactSearchIndexJournal();int end=Math.min(items.size(),start+SEARCH_INDEX_JOURNAL_MAX_LINES);try(Writer writer=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(journal,true),StandardCharsets.UTF_8),16384)){for(int i=start;i<end;i++){Models.Item item=items.get(i);if(item==null)continue;String key=firstNonEmpty(item.url,item.shareUrl);if(key.isEmpty())continue;JSONObject value=itemToIndexJson(item);value.put("expiresAt",expiresAt);writer.write(value.toString());writer.write(10);writtenItems.add(item);}}if(writtenItems.size()<end)return false;}return true;}catch(Exception ignored){return false;}finally{searchIndexFileLock.unlock();if(!writtenItems.isEmpty())mergeJournalIntoWarmIndex(now,expiresAt,writtenItems);}}
   private void compactSearchIndexJournal(){File file=new File(context.getFilesDir(),SEARCH_INDEX_FILE),journal=new File(context.getFilesDir(),SEARCH_INDEX_JOURNAL_FILE);if(!journal.isFile()||journal.length()==0)return;if(journal.length()>SEARCH_INDEX_JOURNAL_HARD_BYTES){try{journal.delete();}catch(Exception ignored){}searchBackfillIndex=null;return;}searchIndexFileLock.lock();try{LinkedHashMap<String,CachedDirectoryEntry> entries=readDurableSearchIndexLocked(file,journal);trimIndexEntries(entries,adaptiveSearchIndexItems());JSONObject values=new JSONObject();int index=0;for(CachedDirectoryEntry entry:entries.values()){JSONObject value=itemToIndexJson(entry.item);value.put("expiresAt",entry.expiresAt);values.put(String.valueOf(index++),value);}writeAtomic(file,new JSONObject().put("items",values).put("updatedAt",System.currentTimeMillis()).toString());if(journal.isFile())journal.delete();searchBackfillIndex=null;}catch(Exception ignored){}finally{searchIndexFileLock.unlock();}}
 
   private DirectorySearchIndex directorySearchIndex()throws IOException{long revision=directoryCacheRevision.get();DirectorySearchIndex cached=directorySearchIndex;if(cached!=null&&cached.revision==revision)return cached;synchronized(directorySearchIndexLock){cached=directorySearchIndex;if(cached!=null&&cached.revision==revision)return cached;int limit=adaptiveSearchIndexItems();List<CachedDirectoryEntry> entries=new ArrayList<>();for(Models.Source source:directoryIndexSources(null)){if(entries.size()>=limit)break;ArrayDeque<Models.Item> folders=new ArrayDeque<>();ArrayDeque<Integer> depths=new ArrayDeque<>();ArrayDeque<String> paths=new ArrayDeque<>();Set<String> seenFolders=new HashSet<>();Models.Item root=new Models.Item();root.title=source.title;root.url=root.shareUrl=source.url;root.password=source.password;root.folder=true;root.source=source.title;root.sourceId=source.id;enqueueFolder(folders,seenFolders,root,null);depths.add(0);paths.add("");while(!folders.isEmpty()){Models.Item folder=folders.removeFirst();int depth=depths.removeFirst();String parentPath=paths.removeFirst();for(int page=1;;page++){Models.Folder value=readFolderCache(folder.url,folder.password,page);if(value==null)break;for(Models.Item raw:value.items){Models.Item item=copyItem(raw);inherit(item,folder);item.source=source.title;item.sourceId=source.id;String itemPath=parentPath.isEmpty()?item.title:parentPath+"/"+item.title;if(entries.size()>=limit)break;entries.add(new CachedDirectoryEntry(copyItem(item),source.id,depth,page,itemPath));if(item.folder){int before=folders.size();enqueueFolder(folders,seenFolders,item,folder);if(folders.size()>before){depths.add(depth+1);paths.add(itemPath);}}}if(!value.hasMore)break;}}}appendSearchBackfill(entries);cached=new DirectorySearchIndex(revision,Collections.unmodifiableList(entries));directorySearchIndex=cached;return cached;}}
@@ -2842,7 +2911,7 @@ final class LanzouCore extends LanzouNetworkEngine {
   Models.Folder indexedFolderSnapshot(Models.Source source,long retentionMillis)throws IOException{Models.Folder out=new Models.Folder();if(source==null)return out;out.title=source.title;out.publisher=source.publisher;out.avatarUrl=source.metadataOverride?source.avatarUrl:cachedPublisherAvatar(source.url,source.publisher);out.description=source.description;out.url=source.url;out.password=source.password;out.page=1;out.hasMore=false;String id=sourceId(source);SharedPreferences state=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);if(!indexFresh(indexRegions(state).optLong(indexRegionKey(source)),System.currentTimeMillis(),retentionMillis))return out;LinkedHashMap<String,Models.Item> items=new LinkedHashMap<>();for(CachedDirectoryEntry entry:liveSearchBackfillIndexForSearch().entries)if(id.equals(entry.sourceId))items.putIfAbsent(indexedMatchKey(entry.item),copyItem(entry.item));for(CachedDirectoryEntry entry:searchBackfillIndexForSearch().entries)if(id.equals(entry.sourceId))items.putIfAbsent(indexedMatchKey(entry.item),copyItem(entry.item));DirectorySearchIndex warm=warmDirectorySearchIndexForSearch();if(warm!=null)for(CachedDirectoryEntry entry:warm.entries)if(id.equals(entry.sourceId))items.putIfAbsent(indexedMatchKey(entry.item),copyItem(entry.item));out.items.addAll(items.values());return out;}
 
     /** Records a batch of sources completed by foreground directory search in one persisted state update. */
-    IndexSnapshot markSearchSourcesIndexed(Collection<String> sourceIds,String source,long retentionMillis)throws Exception{LinkedHashSet<String> ids=new LinkedHashSet<>();if(sourceIds!=null)for(String id:sourceIds)if(id!=null&&!id.isEmpty())ids.add(id);List<Models.Source> sources=directoryIndexWorkSources();synchronized(DIRECTORY_INDEX_STATE_LOCK){SharedPreferences state=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);JSONObject regions=indexRegions(state);long now=System.currentTimeMillis(),updated=0;int total=sources.size(),done=0;boolean changed=false;for(Models.Source item:sources)if(ids.contains(sourceId(item))){String key=indexRegionKey(item);if(regions.optLong(key)!=now){regions.put(key,now);changed=true;}}for(Models.Source item:sources){long at=regions.optLong(indexRegionKey(item));if(indexFresh(at,now,retentionMillis)){done++;updated=Math.max(updated,at);}}if(changed)persistIndexState(state,regions,done,total,source,updated);return new IndexSnapshot(done,total,changed?source:state.getString("current_source",""),Math.max(updated,state.getLong("updated_at",0)),scopedFailureCount(sources));}}
+    IndexSnapshot markSearchSourcesIndexed(Collection<String> sourceIds,String source,long retentionMillis)throws Exception{LinkedHashSet<String> ids=new LinkedHashSet<>();if(sourceIds!=null)for(String id:sourceIds)if(id!=null&&!id.isEmpty())ids.add(id);List<Models.Source> sources=directoryIndexWorkSources();synchronized(DIRECTORY_INDEX_STATE_LOCK){SharedPreferences state=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);JSONObject regions=indexRegions(state),coverage=indexCoverage(state),counts=indexCounts(state);long now=System.currentTimeMillis(),updated=0;int total=sources.size(),done=0;boolean changed=false,metadataChanged=false;for(Models.Source item:sources)if(ids.contains(sourceId(item))){String key=indexRegionKey(item);if(regions.optLong(key)!=now){regions.put(key,now);changed=true;}if(coverage.has(key)){coverage.remove(key);metadataChanged=true;}if(counts.has(key)){counts.remove(key);metadataChanged=true;}}for(Models.Source item:sources){long at=regions.optLong(indexRegionKey(item));if(indexFresh(at,now,retentionMillis)){done++;updated=Math.max(updated,at);}}if(changed)persistIndexState(state,regions,done,total,source,updated);if(metadataChanged)state.edit().putString(SEARCH_REGION_COVERAGE_KEY,coverage.toString()).putString(SEARCH_REGION_COUNTS_KEY,counts.toString()).apply();return new IndexSnapshot(done,total,changed?source:state.getString("current_source",""),Math.max(updated,state.getLong("updated_at",0)),scopedFailureCount(sources));}}
 
     private int scopedFailureCount(List<Models.Source> sources){Set<String> ids=new HashSet<>();for(Models.Source source:sources)ids.add(sourceId(source));int failed=0;for(IndexEvent.Failure failure:indexFailureStore().list())if(ids.contains(failure.sourceId))failed++;return failed;}
 
@@ -2856,7 +2925,7 @@ final class LanzouCore extends LanzouNetworkEngine {
   void buildDirectoryIndex(int concurrency,long retentionMillis,boolean forceRefresh,boolean recursiveFolders,boolean foreground,IndexProgress progress)throws Exception{
     List<Models.Source> requestedScope=directoryIndexScope;
     if(requestedScope!=null&&requestedScope.isEmpty()){if(progress!=null)progress.onProgress(0,0,"",true);return;}
-    if(closed.get())return;directoryCachingEnabled=true;List<Models.Source> scope;long generation;synchronized(directoryIndexScopeLock){scope=directoryIndexScope;synchronized(DIRECTORY_INDEX_STATE_LOCK){generation=indexGeneration.incrementAndGet();indexCancelled.set(false);indexCursor=null;}}List<Models.Source> sources=scope!=null?scope:resolveDirectoryIndexSources(null,true);boolean scoped=scope!=null;int total=sources.size();SharedPreferences state=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);if(forceRefresh)resetSearchIndexStorage(state,scoped?sources:null);List<Integer> pending=new ArrayList<>();int done=0;synchronized(DIRECTORY_INDEX_STATE_LOCK){if(!indexGenerationCurrent(generation))return;JSONObject regions=indexRegions(state);if(!scoped){Set<String> currentKeys=new HashSet<>();for(Models.Source source:sources)currentKeys.add(indexRegionKey(source));pruneIndexRegions(regions,currentKeys);}long now=System.currentTimeMillis();for(int i=0;i<total;i++){long at=regions.optLong(indexRegionKey(sources.get(i)));if(!forceRefresh&&indexFresh(at,now,retentionMillis))done++;else pending.add(i);}persistIndexState(state,regions,done,total,"",state.getLong("updated_at",0));}final java.util.concurrent.atomic.AtomicInteger liveDone=new java.util.concurrent.atomic.AtomicInteger(done);if(progress!=null)progress.onProgress(done,total,"",true);if(pending.isEmpty()){if(indexGenerationCurrent(generation)){compactSearchIndexJournal();warmDirectorySearchIndex();}return;}int workers=indexPolicyWorkers(indexPolicy,pending.size());if(concurrency>0)workers=Math.min(workers,concurrency);long pauseMillis=indexPolicyPauseMillis(indexPolicy);ThreadPoolExecutor pool=foreground?searchPool:backgroundPool;ExecutorCompletionService<Integer> completed=new ExecutorCompletionService<>(pool);Set<Future<Integer>> inFlight=Collections.newSetFromMap(new IdentityHashMap<>());int next=0,running=0;IndexStateBatch batch=new IndexStateBatch(state,sources,retentionMillis,generation);try{while((next<pending.size()||running>0)&&indexGenerationCurrent(generation)){boolean saturated=false;if(next<pending.size()&&indexGenerationCurrent(generation))while(next<pending.size()&&running<workers&&indexGenerationCurrent(generation)){int index=pending.get(next);try{Future<Integer> future=completed.submit(()->indexDirectorySourceResult(sources,index,retentionMillis,recursiveFolders,foreground,progress,liveDone,total,generation));inFlight.add(future);next++;running++;}catch(RejectedExecutionException error){if(pool.isShutdown()||closed.get())throw error;saturated=true;break;}}if(running==0){if(!saturated)break;TimeUnit.MILLISECONDS.sleep(10L);continue;}Future<Integer> future=completed.take();inFlight.remove(future);running--;if(pauseMillis>0L)TimeUnit.MILLISECONDS.sleep(pauseMillis);int result=future.get();if(!indexGenerationCurrent(generation))break;if(result==INDEX_RESULT_CANCELLED)continue;int index=result>=0?result:-result-1;boolean success=result>=0;String source=sources.get(index).title;if(success)done=liveDone.incrementAndGet();batch.record(sources.get(index),success);if(progress!=null)progress.onProgress(done,total,source,success);}}finally{for(Future<Integer> future:inFlight)future.cancel(true);pool.purge();batch.flush();}if(indexGenerationCurrent(generation)){compactSearchIndexJournal();warmDirectorySearchIndex();}
+if(closed.get())return;directoryCachingEnabled=true;List<Models.Source> scope;long generation;synchronized(directoryIndexScopeLock){scope=directoryIndexScope;synchronized(DIRECTORY_INDEX_STATE_LOCK){generation=indexGeneration.incrementAndGet();indexCancelled.set(false);indexCursor=null;}}List<Models.Source> sources=scope!=null?scope:resolveDirectoryIndexSources(null,true);boolean scoped=scope!=null;int total=sources.size();SharedPreferences state=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);if(forceRefresh)resetSearchIndexStorage(state,scoped?sources:null);List<Integer> pending=new ArrayList<>();int done=0;synchronized(DIRECTORY_INDEX_STATE_LOCK){if(!indexGenerationCurrent(generation))return;JSONObject regions=indexRegions(state);if(!scoped){Set<String> currentKeys=new HashSet<>();for(Models.Source source:sources)currentKeys.add(indexRegionKey(source));pruneIndexRegions(regions,currentKeys);}long now=System.currentTimeMillis();for(int i=0;i<total;i++){long at=regions.optLong(indexRegionKey(sources.get(i)));if(!forceRefresh&&indexFresh(at,now,retentionMillis))done++;else pending.add(i);}persistIndexState(state,regions,done,total,"",state.getLong("updated_at",0));}final java.util.concurrent.atomic.AtomicInteger liveDone=new java.util.concurrent.atomic.AtomicInteger(done);if(progress!=null)progress.onProgress(done,total,"",true);if(pending.isEmpty()){if(indexGenerationCurrent(generation)){compactSearchIndexJournal();warmDirectorySearchIndex();}return;}int workers=indexPolicyWorkers(indexPolicy,pending.size());if(concurrency>0)workers=Math.min(workers,concurrency);long pauseMillis=indexPolicyPauseMillis(indexPolicy);ThreadPoolExecutor pool=foreground?searchPool:backgroundPool;ExecutorCompletionService<Integer> completed=new ExecutorCompletionService<>(pool);Set<Future<Integer>> inFlight=Collections.newSetFromMap(new IdentityHashMap<>());int next=0,running=0;IndexStateBatch batch=new IndexStateBatch(state,sources,retentionMillis,generation,recursiveFolders?"r":"f");try{while((next<pending.size()||running>0)&&indexGenerationCurrent(generation)){boolean saturated=false;if(next<pending.size()&&indexGenerationCurrent(generation))while(next<pending.size()&&running<workers&&indexGenerationCurrent(generation)){int index=pending.get(next);try{Future<Integer> future=completed.submit(()->indexDirectorySourceResult(sources,index,retentionMillis,recursiveFolders,foreground,progress,liveDone,total,generation));inFlight.add(future);next++;running++;}catch(RejectedExecutionException error){if(pool.isShutdown()||closed.get())throw error;saturated=true;break;}}if(running==0){if(!saturated)break;TimeUnit.MILLISECONDS.sleep(10L);continue;}Future<Integer> future=completed.take();inFlight.remove(future);running--;if(pauseMillis>0L)TimeUnit.MILLISECONDS.sleep(pauseMillis);int result=future.get();if(!indexGenerationCurrent(generation))break;if(result==INDEX_RESULT_CANCELLED)continue;int index=result>=0?result:-result-1;boolean success=result>=0;String source=sources.get(index).title;if(success)done=liveDone.incrementAndGet();batch.record(sources.get(index),success);if(progress!=null)progress.onProgress(done,total,source,success);}}finally{for(Future<Integer> future:inFlight)future.cancel(true);pool.purge();batch.flush();}if(indexGenerationCurrent(generation)){compactSearchIndexJournal();warmDirectorySearchIndex();}
   }
 
   void mergeSearchResultsIntoIndex(List<Models.Item> items,long retentionMillis){
@@ -3060,9 +3129,10 @@ final class LanzouCore extends LanzouNetworkEngine {
     folders.addLast(root);seenFolders.add(searchFolderKey(rootItem.url));
     int flushItems=searchIndexFlushItems();
     List<Models.Item> pendingIndex=new ArrayList<>(flushItems);
+    Set<String> indexedKeys=new HashSet<>();
     long startedNanos=System.nanoTime();
     int pagesDone=0,itemsDone=0;
-    boolean failed=false,rootFailed=false;
+    boolean failed=false,rootFailed=false,indexWriteFailed=!resetSearchIndexSourceForSearch(source,false);
     ExecutorCompletionService<IndexFolderScan> completed=new ExecutorCompletionService<>(SOURCE_UA_POOL);
     List<Future<IndexFolderScan>> futures=new ArrayList<>();
     int running=0;
@@ -3102,12 +3172,13 @@ final class LanzouCore extends LanzouNetworkEngine {
             item.source=source.title;item.sourceId=sourceIdentity;
             String itemPath=scan.seed.path.isEmpty()?item.title:scan.seed.path+"/"+item.title;
             if(item.description==null||item.description.isEmpty())item.description=itemPath;
+            indexedKeys.add(indexedMatchKey(item));
             pageIndex.add(item);pendingIndex.add(item);
             if(recursiveFolders&&item.folder)enqueueIndexFolder(folders,seenFolders,item,scan.seed.item,itemPath);
           }
           itemsDone+=pageIndex.size();pagesDone++;
           recordSearchResultsInMemory(pageIndex,retentionMillis);
-          if(pendingIndex.size()>=flushItems)flushIndexBatch(pendingIndex,retentionMillis);
+          if(pendingIndex.size()>=flushItems&&!flushIndexBatch(pendingIndex,retentionMillis))indexWriteFailed=true;
           IndexEvent.Page pageEvent=new IndexEvent.Page(sourceIdentity,source.title,scan.seed.path,page.page,pageIndex.size(),itemsDone,page.firstPage,!page.hasMore,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startedNanos));
           indexCursor=new IndexCursor(pageEvent);
           if(progress!=null)progress.onPage(pageEvent);
@@ -3119,18 +3190,25 @@ final class LanzouCore extends LanzouNetworkEngine {
             item.source=source.title;item.sourceId=sourceIdentity;
             String itemPath=scan.seed.path.isEmpty()?item.title:scan.seed.path+"/"+item.title;
             if(item.description==null||item.description.isEmpty())item.description=itemPath;
+            indexedKeys.add(indexedMatchKey(item));
             extra.add(item);pendingIndex.add(item);
             if(recursiveFolders&&item.folder)enqueueIndexFolder(folders,seenFolders,item,scan.seed.item,itemPath);
           }
           itemsDone+=extra.size();
           recordSearchResultsInMemory(extra,retentionMillis);
-          if(pendingIndex.size()>=flushItems)flushIndexBatch(pendingIndex,retentionMillis);
+          if(pendingIndex.size()>=flushItems&&!flushIndexBatch(pendingIndex,retentionMillis))indexWriteFailed=true;
         }
       }
     }finally{
       for(Future<?> future:futures)if(!future.isDone())future.cancel(true);
-      if(!pendingIndex.isEmpty()&&generation==indexGeneration.get()&&!indexCancelled.get()&&!closed.get()&&!Thread.currentThread().isInterrupted())flushIndexBatch(pendingIndex,retentionMillis);
+      if(!pendingIndex.isEmpty()){
+        if(generation==indexGeneration.get()&&!indexCancelled.get()&&!closed.get()&&!Thread.currentThread().isInterrupted()){if(!flushIndexBatch(pendingIndex,retentionMillis))indexWriteFailed=true;}
+        else indexWriteFailed=true;
+      }
     }
+    String regionKey=indexRegionKey(source);
+    lastIndexedSourceComplete.put(regionKey,!failed&&!rootFailed&&!indexWriteFailed);
+    lastIndexedSourceCounts.put(regionKey,indexedKeys.size());
     if(rootFailed){
       if(progress!=null&&generation==indexGeneration.get()&&!indexCancelled.get()&&!closed.get())progress.onSource(new IndexEvent.Source(sourceIdentity,source.title,false,false,pagesDone,itemsDone,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startedNanos)));
       return false;
@@ -3151,7 +3229,7 @@ final class LanzouCore extends LanzouNetworkEngine {
     List<String> retried=indexFailureStore().markRetry(requested);if(retried.isEmpty())return;
     List<Models.Source> selected=new ArrayList<>();for(Models.Source source:all)if(retried.contains(sourceId(source)))selected.add(source);
     if(selected.isEmpty()){for(String id:retried)indexFailureStore().removeSource(id);return;}
-    SharedPreferences state=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);IndexStateBatch batch=new IndexStateBatch(state,all,retentionMillis,generation);
+    SharedPreferences state=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);IndexStateBatch batch=new IndexStateBatch(state,all,retentionMillis,generation,recursiveFolders?"r":"f");
     int workers=indexPolicyWorkers(indexPolicy,selected.size());if(concurrency>0)workers=Math.min(workers,concurrency);ExecutorCompletionService<Integer> completed=new ExecutorCompletionService<>(searchPool);long pauseMillis=indexPolicyPauseMillis(indexPolicy);Set<Future<Integer>> inFlight=Collections.newSetFromMap(new IdentityHashMap<>());int next=0,running=0,done=0;
     try{while((next<selected.size()||running>0)&&indexGenerationCurrent(generation)){boolean saturated=false;while(next<selected.size()&&running<workers&&indexGenerationCurrent(generation)){int index=next;try{inFlight.add(completed.submit(()->indexDirectorySourceResult(selected,index,retentionMillis,recursiveFolders,true,progress,new java.util.concurrent.atomic.AtomicInteger(0),selected.size(),generation)));next++;running++;}catch(RejectedExecutionException error){if(searchPool.isShutdown()||closed.get())throw error;saturated=true;break;}}if(running==0){if(!saturated)break;TimeUnit.MILLISECONDS.sleep(10L);continue;}Future<Integer> future=completed.take();inFlight.remove(future);running--;if(pauseMillis>0L)TimeUnit.MILLISECONDS.sleep(pauseMillis);int result=future.get();if(!indexGenerationCurrent(generation))break;if(result==INDEX_RESULT_CANCELLED)continue;int index=result>=0?result:-result-1;Models.Source source=selected.get(index);if(result>=0)done++;batch.record(source,result>=0);if(progress!=null)progress.onProgress(done,selected.size(),source.title,result>=0);}}
     finally{for(Future<Integer> future:inFlight)future.cancel(true);searchPool.purge();batch.flush();}
@@ -3160,7 +3238,7 @@ final class LanzouCore extends LanzouNetworkEngine {
     if(indexGenerationCurrent(generation)){compactSearchIndexJournal();warmDirectorySearchIndex();}
   }
 
-    private void flushIndexBatch(List<Models.Item> pendingIndex,long retentionMillis){if(pendingIndex.isEmpty())return;appendSearchIndexJournal(pendingIndex,retentionMillis);pendingIndex.clear();}
+    private boolean flushIndexBatch(List<Models.Item> pendingIndex,long retentionMillis){if(pendingIndex.isEmpty())return true;boolean ok=appendSearchIndexJournal(pendingIndex,retentionMillis);pendingIndex.clear();return ok;}
 
 
   /** Derives missing child directory ancestry from originPath against the current catalog. Returns true when a parent was filled in. */
@@ -3168,25 +3246,35 @@ final class LanzouCore extends LanzouNetworkEngine {
 
   private static String childParentPath(String originPath){String value=cleanRuleCell(originPath);int split=value.lastIndexOf(ORIGIN_PATH_SEPARATOR);return split<0?"":value.substring(0,split).trim();}
 
-  private static String indexRegionKey(Models.Source source){String value=source.id+'\n'+source.url+'\n'+source.password;return Integer.toHexString(value.hashCode())+":"+value.length();}
+  static String indexRegionKey(Models.Source source){String value=source.id+'\n'+source.url+'\n'+source.password;return Integer.toHexString(value.hashCode())+":"+value.length();}
   private static boolean indexFresh(long indexedAt,long now,long retentionMillis){return indexedAt>0&&(retentionMillis<=0||now-indexedAt<retentionMillis);}
+  private static boolean searchIndexRegionFresh(long indexedAt,long now){return indexedAt>0&&now-indexedAt<SEARCH_INDEX_REUSE_MILLIS;}
   private static int indexFreshCount(JSONObject regions,List<Models.Source> sources,long now,long retentionMillis){int done=0;for(Models.Source source:sources)if(indexFresh(regions.optLong(indexRegionKey(source)),now,retentionMillis))done++;return done;}
   private static JSONObject indexRegions(SharedPreferences state){try{return new JSONObject(state.getString("regions","{}"));}catch(Exception ignored){return new JSONObject();}}
+  private static JSONObject indexCoverage(SharedPreferences state){try{return new JSONObject(state.getString(SEARCH_REGION_COVERAGE_KEY,"{}"));}catch(Exception ignored){return new JSONObject();}}
+  private static JSONObject indexCounts(SharedPreferences state){try{return new JSONObject(state.getString(SEARCH_REGION_COUNTS_KEY,"{}"));}catch(Exception ignored){return new JSONObject();}}
   private static void pruneIndexRegions(JSONObject regions,Set<String> keep){List<String> stale=new ArrayList<>();for(Iterator<String> keys=regions.keys();keys.hasNext();){String key=keys.next();if(!keep.contains(key))stale.add(key);}for(String key:stale)regions.remove(key);}
+  private static void pruneIndexKeyed(JSONObject values,Set<String> keep){List<String> stale=new ArrayList<>();for(Iterator<String> keys=values.keys();keys.hasNext();){String key=keys.next();if(!keep.contains(key))stale.add(key);}for(String key:stale)values.remove(key);}
+  private void removeSearchIndexCoverage(Models.Source source){if(source==null)return;String key=indexRegionKey(source);synchronized(DIRECTORY_INDEX_STATE_LOCK){SharedPreferences state=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);JSONObject coverage=indexCoverage(state),counts=indexCounts(state);if(coverage.has(key)||counts.has(key)){coverage.remove(key);counts.remove(key);state.edit().putString(SEARCH_REGION_COVERAGE_KEY,coverage.toString()).putString(SEARCH_REGION_COUNTS_KEY,counts.toString()).apply();}}}
+  private void markSearchSourceIndexFresh(Models.Source source,boolean recursive,int itemCount)throws JSONException{if(!directoryCachingEnabled||source==null)return;String key=indexRegionKey(source),coverageValue=recursive?"r":"f";long now=System.currentTimeMillis();synchronized(DIRECTORY_INDEX_STATE_LOCK){SharedPreferences state=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);JSONObject regions=indexRegions(state),coverage=indexCoverage(state),counts=indexCounts(state);regions.put(key,now);coverage.put(key,coverageValue);counts.put(key,Math.max(0,itemCount));state.edit().putString("regions",regions.toString()).putString(SEARCH_REGION_COVERAGE_KEY,coverage.toString()).putString(SEARCH_REGION_COUNTS_KEY,counts.toString()).putLong("updated_at",Math.max(now,state.getLong("updated_at",0))).apply();}}
     private static void persistIndexState(SharedPreferences state,JSONObject regions,int done,int total,String source,long updatedAt){synchronized(DIRECTORY_INDEX_STATE_LOCK){long persistedAt=Math.max(updatedAt,state.getLong("updated_at",0));String current=source==null||source.isEmpty()?state.getString("current_source",""):source;state.edit().putString("regions",regions.toString()).putInt("done",Math.max(0,Math.min(total,done))).putInt("total",total).putString("current_source",current).putLong("updated_at",persistedAt).apply();}}
     private final class IndexStateBatch {
-      final SharedPreferences state;final List<Models.Source> sources;final long retentionMillis,generation;
-      final Map<String,Long> pending=new LinkedHashMap<>();int processed;long lastFlush=System.nanoTime();String source="";
-      IndexStateBatch(SharedPreferences state,List<Models.Source> sources,long retentionMillis,long generation){this.state=state;this.sources=sources;this.retentionMillis=retentionMillis;this.generation=generation;}
-      void record(Models.Source item,boolean success)throws JSONException{source=item.title;if(success)pending.put(indexRegionKey(item),System.currentTimeMillis());processed++;if(processed>=50||System.nanoTime()-lastFlush>=TimeUnit.SECONDS.toNanos(3))flush();}
+      final SharedPreferences state;final List<Models.Source> sources;final long retentionMillis,generation;final String coverage;
+      final Map<String,Long> pending=new LinkedHashMap<>();final Map<String,String> pendingCoverage=new LinkedHashMap<>();final Map<String,Integer> pendingCounts=new LinkedHashMap<>();final Set<String> incomplete=new LinkedHashSet<>();int processed;long lastFlush=System.nanoTime();String source="";
+      IndexStateBatch(SharedPreferences state,List<Models.Source> sources,long retentionMillis,long generation,String coverage){this.state=state;this.sources=sources;this.retentionMillis=retentionMillis;this.generation=generation;this.coverage=coverage==null||coverage.isEmpty()?"f":coverage;}
+      void record(Models.Source item,boolean success)throws JSONException{source=item.title;String key=indexRegionKey(item);if(success){pending.put(key,System.currentTimeMillis());Boolean complete=lastIndexedSourceComplete.remove(key);Integer count=lastIndexedSourceCounts.remove(key);if(Boolean.TRUE.equals(complete)&&count!=null){pendingCoverage.put(key,coverage);pendingCounts.put(key,count);}else incomplete.add(key);}else{pending.remove(key);pendingCoverage.remove(key);pendingCounts.remove(key);lastIndexedSourceComplete.remove(key);lastIndexedSourceCounts.remove(key);incomplete.add(key);}processed++;if(processed>=50||System.nanoTime()-lastFlush>=TimeUnit.SECONDS.toNanos(3))flush();}
       void flush()throws JSONException{
         if(processed==0)return;
         synchronized(DIRECTORY_INDEX_STATE_LOCK){
           if(generation!=indexGeneration.get())return;
-          JSONObject regions=indexRegions(state);long updated=state.getLong("updated_at",0);
+          JSONObject regions=indexRegions(state),coverageMap=indexCoverage(state),countsMap=indexCounts(state);long updated=state.getLong("updated_at",0);
           for(Map.Entry<String,Long> entry:pending.entrySet()){long value=Math.max(regions.optLong(entry.getKey()),entry.getValue());regions.put(entry.getKey(),value);updated=Math.max(updated,value);}
+          for(String key:incomplete){coverageMap.remove(key);countsMap.remove(key);}
+          for(Map.Entry<String,String> entry:pendingCoverage.entrySet())coverageMap.put(entry.getKey(),entry.getValue());
+          for(Map.Entry<String,Integer> entry:pendingCounts.entrySet())countsMap.put(entry.getKey(),entry.getValue());
           persistIndexState(state,regions,indexFreshCount(regions,sources,System.currentTimeMillis(),retentionMillis),sources.size(),source,updated);
-          pending.clear();processed=0;lastFlush=System.nanoTime();
+          state.edit().putString(SEARCH_REGION_COVERAGE_KEY,coverageMap.toString()).putString(SEARCH_REGION_COUNTS_KEY,countsMap.toString()).apply();
+          pending.clear();pendingCoverage.clear();pendingCounts.clear();incomplete.clear();processed=0;lastFlush=System.nanoTime();
         }
       }
     }
@@ -3749,6 +3837,64 @@ final class LanzouCore extends LanzouNetworkEngine {
    */
   static boolean compositeMemberHydrationEnabled(Models.SearchOptions options){return options!=null&&options.directoryEnabled();}
 
+  /**
+   * Marks official directory states whose persisted region is at most thirty minutes old and whose
+   * coverage matches the current search shape as reusable.  Reused states receive their matches
+   * directly from the shared index and skip both API and directory network work.
+   */
+  private void prepareSearchIndexReuse(List<SourceSearchState> states,Models.SearchOptions options,String query)throws IOException{
+    if(!directoryCachingEnabled||!options.directoryEnabled()||!options.untilLastPage||options.maxPages!=0||!options.scopeSources.isEmpty())return;
+    long now=System.currentTimeMillis();SharedPreferences statePrefs=context.getSharedPreferences(DIRECTORY_INDEX_PREFS,Context.MODE_PRIVATE);
+    JSONObject regions,coverage,counts;
+    synchronized(DIRECTORY_INDEX_STATE_LOCK){regions=indexRegions(statePrefs);coverage=indexCoverage(statePrefs);counts=indexCounts(statePrefs);}
+    String requiredCoverage=options.recursiveFolders?"r":"f";
+    LinkedHashMap<String,List<SourceSearchState>> byIndexId=new LinkedHashMap<>();
+    Map<String,String> regionKeyByIndexId=new LinkedHashMap<>();
+    for(SourceSearchState state:states){
+      if(state.hydrate!=null||state.source.kind!=Models.SOURCE_OFFICIAL)continue;
+      state.indexEligible=true;
+      String regionKey=indexRegionKey(state.source);
+      if(!searchIndexRegionFresh(regions.optLong(regionKey),now))continue;
+      if(!requiredCoverage.equals(coverage.optString(regionKey,"f")))continue;
+      String indexId=sourceId(state.source);if(indexId.isEmpty())continue;
+      byIndexId.computeIfAbsent(indexId,key->new ArrayList<>()).add(state);
+      regionKeyByIndexId.putIfAbsent(indexId,regionKey);
+    }
+    if(byIndexId.isEmpty())return;
+    Set<String> candidateIds=new HashSet<>(byIndexId.keySet());
+    LinkedHashMap<String,CachedDirectoryEntry> entries=new LinkedHashMap<>();
+    for(Map.Entry<String,CachedDirectoryEntry> entry:liveSearchBackfill.entrySet()){CachedDirectoryEntry value=entry.getValue();if(value!=null&&value.expiresAt>=now&&candidateIds.contains(value.sourceId))entries.put(value.matchKey,value);}
+    DirectorySearchIndex durable=searchBackfillIndexForSearch();
+    if(durable!=null)for(CachedDirectoryEntry entry:durable.entries)if(candidateIds.contains(entry.sourceId))entries.putIfAbsent(entry.matchKey,entry);
+    Map<String,Integer> availableByIndexId=new HashMap<>();for(CachedDirectoryEntry entry:entries.values())availableByIndexId.merge(entry.sourceId,1,Integer::sum);
+    Set<String> validIds=new LinkedHashSet<>(),needWarm=new LinkedHashSet<>();
+    Map<String,Integer> expectedById=new HashMap<>();
+    for(Map.Entry<String,List<SourceSearchState>> group:byIndexId.entrySet()){
+      String id=group.getKey(),regionKey=regionKeyByIndexId.get(id);int expected=counts.has(regionKey)?counts.optInt(regionKey,-1):-1;expectedById.put(id,expected);
+      int available=availableByIndexId.getOrDefault(id,0);
+      if(expected<0||expected==0||available>=expected)validIds.add(id);else needWarm.add(id);
+    }
+    if(!needWarm.isEmpty()){
+      DirectorySearchIndex warm=warmDirectorySearchIndexForSearch();
+      if(warm!=null)for(CachedDirectoryEntry entry:warm.entries)if(needWarm.contains(entry.sourceId))entries.putIfAbsent(entry.matchKey,entry);
+      Map<String,Integer> warmedCounts=new HashMap<>();for(CachedDirectoryEntry entry:entries.values())if(needWarm.contains(entry.sourceId))warmedCounts.merge(entry.sourceId,1,Integer::sum);
+      for(String id:needWarm){int expected=expectedById.getOrDefault(id,-1);if(expected<0||expected==0||warmedCounts.getOrDefault(id,0)>=expected)validIds.add(id);}
+    }
+    if(validIds.isEmpty())return;
+    String folded=foldSearchQuery(query==null?"":query.trim());int level=options.matchingLevel();
+    Map<String,List<Models.Item>> matchesByIndexId=new HashMap<>();
+    for(CachedDirectoryEntry entry:entries.values()){
+      if(!validIds.contains(entry.sourceId)||expectedById.getOrDefault(entry.sourceId,-1)==0)continue;
+      if(!matches(entry.item,folded,level))continue;
+      Models.Item match=copyItem(entry.item);match.indexHit=true;matchesByIndexId.computeIfAbsent(entry.sourceId,key->new ArrayList<>()).add(match);
+    }
+    for(String id:validIds)for(SourceSearchState state:byIndexId.get(id)){
+      state.local.clear();List<Models.Item> matches=matchesByIndexId.get(id);
+      if(matches!=null)for(Models.Item match:matches){Models.Item copy=copyItem(match);copy.source=state.displaySource;copy.sourceId=state.groupKey;state.local.add(copy);}
+      state.indexReused=true;state.indexEligible=false;state.apiDone=true;state.dirDone=true;state.folders.clear();
+    }
+  }
+
   private static boolean apiSearchCapable(Models.Source source){
     if(source==null||source.kind==Models.SOURCE_SINGLE)return false;
     if(source.kind!=Models.SOURCE_COMPOSITE)return source.searchable;
@@ -3781,6 +3927,7 @@ final class LanzouCore extends LanzouNetworkEngine {
         for(Models.SourceMember member:source.members)if(inCompositeScope(member,scope)&&member.kind==Models.MEMBER_REMOTE_FOLDER&&(searchOptions.directoryEnabled()||searchOptions.apiEnabled()&&member.searchable)&&!member.url.isEmpty()&&remoteSeen.add(member.url+'\n'+member.password)){Models.Source nested=remoteSource(member);states.add(new SourceSearchState(nested,query,Collections.emptyList(),group,source.title));}
       }else states.add(new SourceSearchState(source,query,cached));
     }
+    prepareSearchIndexReuse(states,searchOptions,query);
                 try{runSearchCoordinator(states,out,seen,searchResultLock,searchOptions,progress);}finally{if(fastLocalFuture!=null){if(isSearchCancelled(progress)){fastLocalFuture.cancel(true);}else{boolean waited=false;while(!waited){try{fastLocalFuture.get(100L,TimeUnit.MILLISECONDS);waited=true;}catch(java.util.concurrent.TimeoutException pending){if(isSearchCancelled(progress)){fastLocalFuture.cancel(true);waited=true;}}catch(InterruptedException interrupted){fastLocalFuture.cancel(true);Thread.currentThread().interrupt();waited=true;}catch(Exception ignored){waited=true;}}}}searchPool.purge();}
     synchronized(searchResultLock){return new ArrayList<>(out);}
   }
